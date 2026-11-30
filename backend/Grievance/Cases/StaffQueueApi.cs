@@ -1,4 +1,6 @@
+using System.Text.Json.Serialization;
 using HRConnect.Grievance.Employee;
+using HRConnect.Grievance.Evidence;
 using HRConnect.Grievance.Persistence;
 using HRConnect.Grievance.Security;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -14,20 +16,12 @@ internal sealed record StaffQueuePage(long Total, IReadOnlyList<StaffQueueItem> 
 
 internal sealed record StaffDetail(Guid CaseId, string Queue, Guid? Owner, string? Priority, long Revision, bool Closed,
     bool Conflict, string CategoryId, string Mode, DateTimeOffset SubmittedAt, string? SuggestedRoute, string[] Flags,
-    Dictionary<string, string> Answers, string? NamedReporter, StaffTiming? Timing, string? InternalResolution);
+    Dictionary<string, string> Answers, string? NamedReporter, StaffTiming? Timing, string? InternalResolution,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] InvestigationDetail? Investigation = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<EvidenceMetadata>? Evidence = null);
 
 internal sealed record StaffAssignment(Guid CaseId, string Queue, Guid? Owner, string? Priority, long Revision,
     bool Closed, StaffTiming? Timing);
-
-public interface IStaffEvidenceUpload
-{
-    Task<StaffEvidenceReceipt?> StageAsync(Guid caseId, HttpRequest request, NpgsqlTransaction transaction,
-        CancellationToken cancellationToken);
-}
-
-public enum StaffEvidenceStatus { Pending, Available, Failed }
-
-public sealed record StaffEvidenceReceipt(Guid EvidenceId, StaffEvidenceStatus Status);
 
 internal static class StaffQueueApi
 {
@@ -42,6 +36,7 @@ internal static class StaffQueueApi
         if (!string.IsNullOrEmpty(configuration.GetConnectionString("Grievance")))
         {
             services.AddScoped<PostgresCaseStore>();
+            services.AddEvidence();
             services.TryAddScoped<ICaseEvidenceAccess>(provider => provider.GetRequiredService<PostgresCaseStore>());
             services.TryAddScoped<IRestrictedAudit>(provider => provider.GetRequiredService<PostgresCaseStore>());
         }
@@ -69,48 +64,7 @@ internal static class StaffQueueApi
                 context.RequestAborted) is { } detail ? Results.Ok(detail) : ApiErrors.CaseUnavailable()));
 
         staff.MapStaffActions();
-
-        staff.MapGet("/cases/{caseId:guid}/evidence/{evidenceId:guid}", (HttpContext context, Guid caseId, Guid evidenceId) =>
-            WithRuntimeAsync(context, async store =>
-            {
-                var reference = new CaseEvidenceReference(caseId, evidenceId);
-                if (context.RequestServices.GetService<IPrivateEvidenceStore>() is not { } objects)
-                {
-                    return ApiErrors.CaseUnavailable();
-                }
-
-                var audit = context.RequestServices.GetRequiredService<IRestrictedAudit>();
-                var delivery = new EvidenceDelivery(store, objects, audit);
-                var stream = await delivery.OpenAsync(context.User, reference, context.RequestAborted);
-                if (stream is null)
-                {
-                    return ApiErrors.CaseUnavailable();
-                }
-                var deliver = false;
-                try
-                {
-                    deliver = await store.CanReadAsync(context.User, reference, context.RequestAborted);
-                    if (!deliver)
-                    {
-                        await audit.AppendAsync(new(StaffAccess.ActorReference(context.User), AuditAction.EvidenceRead,
-                            DateTimeOffset.UtcNow, null, AuditResult.Denied), CancellationToken.None);
-                        return ApiErrors.CaseUnavailable();
-                    }
-                    context.Response.Headers.XContentTypeOptions = "nosniff";
-                    return Results.File(stream, "application/octet-stream", fileDownloadName: "evidence");
-                }
-                finally
-                {
-                    if (!deliver)
-                    {
-                        await stream.DisposeAsync();
-                    }
-                }
-            }));
-
-        staff.MapPost("/cases/{caseId:guid}/evidence", (HttpContext context, Guid caseId) => WithRuntimeAsync(context,
-            store => store.GuardEvidenceUploadAsync(StaffAccess.ActorReference(context.User), caseId, context.Request,
-                context.RequestServices.GetService<IStaffEvidenceUpload>(), context.RequestAborted)));
+        staff.MapEvidence();
     }
 
     internal static async Task<IResult> WithRuntimeAsync(HttpContext context, Func<PostgresCaseStore, Task<IResult>> run)
