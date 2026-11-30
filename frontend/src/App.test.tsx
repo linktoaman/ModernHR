@@ -1,11 +1,24 @@
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import App from './App';
+import { loadPolicy } from './employee/employeeApi';
 import { FormField, ScrollableTable } from './shared/ui';
 import WorkspaceShell from './shared/WorkspaceShell';
 
+jest.mock('./employee/employeeApi', () => ({
+  ...jest.requireActual('./employee/employeeApi'),
+  loadPolicy: jest.fn(),
+}));
+
 beforeEach(() => {
   window.history.replaceState(null, '', '/');
+  jest.mocked(loadPolicy).mockResolvedValue({
+    policyVersion: 'test',
+    modes: [],
+    categories: [],
+    notices: [],
+    urgentChannels: ['Test urgent channel'],
+  });
 });
 
 /** 3cb8b2bb37814f13b94bd422f10d71c5 TASK-002 AC-003: Skip, fields and table region are keyboard reachable. */
@@ -50,15 +63,14 @@ test('keeps sign-out in the tab order and moves focus on workspace navigation', 
   await user.tab();
   await user.tab();
   expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Sign out' }));
-  await user.keyboard('{Enter}');
-  expect(signOut).toHaveBeenCalledTimes(1);
 
   await user.tab();
   await user.tab();
-  const raiseLink = screen.getByRole('link', { name: 'Raise a grievance' });
-  expect(document.activeElement).toBe(raiseLink);
+  await user.tab();
+  expect(document.activeElement).toBe(screen.getByRole('link', { name: 'Submit a grievance' }));
   await user.keyboard('{Enter}');
-  await waitFor(() => expect(raiseLink.getAttribute('aria-current')).toBe('page'));
+  await waitFor(() => expect(screen.getByRole('link', { name: 'Submit a grievance' })
+    .getAttribute('aria-current')).toBe('page'));
   expect(document.activeElement).toBe(screen.getByRole('main'));
 });
 
@@ -71,18 +83,18 @@ test('derives role areas only from the authenticated session', async () => {
   const navigation = within(screen.getByRole('navigation', { name: 'Workspace' }));
 
   expect(screen.getByRole('heading', { name: 'Workspace unavailable' })).toBeTruthy();
-  expect(navigation.getByRole('link', { name: 'My cases' })).toBeTruthy();
+  expect(navigation.getByRole('link', { name: 'My grievances' })).toBeTruthy();
   expect(navigation.queryByRole('link', { name: 'Reports' })).toBeNull();
   expect(screen.queryByRole('combobox')).toBeNull();
   expect(screen.queryByText(/preview as personas/i)).toBeNull();
-  await user.click(navigation.getByRole('link', { name: 'My cases' }));
-  await screen.findByRole('heading', { name: 'My cases' });
+  await user.click(navigation.getByRole('link', { name: 'My grievances' }));
+  await screen.findByRole('heading', { name: 'My grievances' });
   expect(navigation.queryByRole('link', { name: 'Reports' })).toBeNull();
   expect(signOut).not.toHaveBeenCalled();
 
   rerender(<App session={{ roles: ['oversight'], signOut }} />);
   expect(navigation.getByRole('link', { name: 'Reports' })).toBeTruthy();
-  expect(navigation.queryByRole('link', { name: 'My cases' })).toBeNull();
+  expect(navigation.queryByRole('link', { name: 'My grievances' })).toBeNull();
 });
 
 test('keeps the pilot unavailable without a session and lets visitors toggle the theme', async () => {
@@ -115,7 +127,8 @@ test('announces sign-out failure and allows retry without overlapping requests',
   const button = screen.getByRole('button', { name: 'Sign out' });
   const status = screen.getByRole('status');
 
-  await user.click(button);
+  button.focus();
+  await user.keyboard('{Enter}');
   expect(status.textContent).toBe('Signing out…');
   expect(button.getAttribute('aria-disabled')).toBe('true');
   await user.click(button);
@@ -125,6 +138,6 @@ test('announces sign-out failure and allows retry without overlapping requests',
   expect(status.textContent).toBe('Could not sign out. Try again.');
   await user.click(button);
   expect(signOut).toHaveBeenCalledTimes(2);
-  expect(status.textContent).toBe('');
-  expect(button.getAttribute('aria-disabled')).toBe('false');
+  await screen.findByRole('heading', { name: 'Company sign-in required' });
+  expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
 });
