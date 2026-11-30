@@ -38,6 +38,12 @@ public sealed class EvidenceDelivery(ICaseEvidenceAccess access, IPrivateEvidenc
             {
                 stream = await store.OpenReadAsync(reference, cancellationToken);
                 result = stream is null ? AuditResult.NotFound : AuditResult.Allowed;
+                if (stream is not null && !await access.CanReadAsync(actor, reference, cancellationToken))
+                {
+                    await stream.DisposeAsync();
+                    stream = null;
+                    result = AuditResult.Denied;
+                }
             }
             else
             {
@@ -46,6 +52,10 @@ public sealed class EvidenceDelivery(ICaseEvidenceAccess access, IPrivateEvidenc
         }
         catch
         {
+            if (stream is not null)
+            {
+                await stream.DisposeAsync();
+            }
             await RecordReadAsync(actorReference, reference, AuditResult.Failed);
             throw;
         }
@@ -68,6 +78,7 @@ public sealed class EvidenceDelivery(ICaseEvidenceAccess access, IPrivateEvidenc
 
     private ValueTask RecordReadAsync(Guid? actorReference, CaseEvidenceReference reference, AuditResult result) =>
         audit.AppendAsync(new RestrictedAuditEvent(
-            actorReference, AuditAction.EvidenceRead, DateTimeOffset.UtcNow, reference.EvidenceId, result),
+            actorReference, AuditAction.EvidenceRead, DateTimeOffset.UtcNow,
+            result == AuditResult.Allowed ? reference.EvidenceId : null, result),
             CancellationToken.None);
 }

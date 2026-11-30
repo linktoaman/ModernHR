@@ -18,7 +18,8 @@ internal static class Triage
         StaffActionRequest request, string? suggestedRoute, StaffActor? owner)
     {
         if (current.Closed || request.Owner == Guid.Empty || request.Complexity is not null
-            || request.InternalResolution is not null || Permission(request.Action) is not { } permission
+            || request.InternalResolution is not null || request.Text is not null || request.TaskId is not null
+            || request.Completed is not null || Permission(request.Action) is not { } permission
             || !access.Allows(actor, current, permission | StaffPermission.Read))
         {
             return null;

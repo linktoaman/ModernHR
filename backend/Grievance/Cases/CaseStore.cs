@@ -2,6 +2,7 @@ using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text.Json;
 using HRConnect.Grievance.Employee;
+using HRConnect.Grievance.Evidence;
 using HRConnect.Grievance.Persistence;
 using HRConnect.Grievance.Security;
 using Npgsql;
@@ -228,15 +229,27 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
                 command.Parameters.AddWithValue("case_id", caseId);
                 command.Parameters.AddWithValue("named_permission", actor.Has(StaffPermission.ReadNamedReporter));
                 command.Parameters.AddWithValue("resolution_permission", actor.Has(StaffPermission.ReadResolution));
-                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-                return await reader.ReadAsync(cancellationToken)
-                    ? new StaffDetail(caseId, scope.Queue.Queue, scope.Owner, scope.Priority, scope.Revision, scope.Closed,
+                StaffDetail detail;
+                await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+                {
+                    if (!await reader.ReadAsync(cancellationToken))
+                    {
+                        return null;
+                    }
+                    detail = new(caseId, scope.Queue.Queue, scope.Owner, scope.Priority, scope.Revision, scope.Closed,
                         scope.Conflict, reader.GetString(0), reader.GetString(1), reader.GetFieldValue<DateTimeOffset>(2),
                         Text(reader, 3), reader.GetFieldValue<string[]>(4),
                         JsonSerializer.Deserialize<Dictionary<string, string>>(reader.GetString(5))!, Text(reader, 6),
                         ReadTiming(reader, 8) is { } timing ? DeadlinePolicy.Project(timing, deadlines.Now) : null,
-                        Text(reader, 7))
-                    : null;
+                        Text(reader, 7));
+                }
+                return detail with
+                {
+                    Investigation = actor.Has(StaffPermission.ReadInvestigation)
+                        ? await Investigation.ReadAsync(transaction, caseId, cancellationToken) : null,
+                    Evidence = actor.Has(StaffPermission.ReadEvidence)
+                        ? await EvidenceStore.ListAsync(transaction, caseId, cancellationToken) : null
+                };
             }, token);
 
     internal async Task<TProjection?> GuardStaffReadAsync<TProjection>(Guid? reference, Guid caseId,
@@ -299,6 +312,7 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
         var owner = request.Owner is { } ownerReference && ownerReference != Guid.Empty
             && request.Action is "assign" or "reportConflict" ? await access.ResolveAsync(ownerReference, token) : null;
         var workflowCommand = StaffActionsApi.ParseWorkflow(request);
+        var investigationCommand = Investigation.Parse(request);
         var timing = locked!.Timing;
         var now = deadlines.Now;
         WorkflowChange? workflow = null;
@@ -320,6 +334,14 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
                 return await FinishAsync(StaffActionStatus.Invalid);
             }
             next = current with { Revision = current.Revision + 1, Closed = workflow.Facts.ClosedAt is not null };
+        }
+        else if (investigationCommand is not null)
+        {
+            if (!await Investigation.ApplyAsync(transaction, caseId, investigationCommand, token))
+            {
+                return await FinishAsync(StaffActionStatus.Invalid);
+            }
+            next = current with { Revision = current.Revision + 1 };
         }
         else if (Triage.Plan(access, actor, current, request, locked.SuggestedRoute, owner) is { } triaged)
         {
@@ -372,7 +394,9 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
             AddNullable(update, "employee_guidance", NpgsqlDbType.Text, workflow?.EmployeeStatus?.Guidance);
             if (await update.ExecuteNonQueryAsync(token) != 1)
             {
-                return await FinishAsync(StaffActionStatus.Stale);
+                await transaction.RollbackAsync(token);
+                await AuditAsync(reference, caseId, "case_action", AuditResult.Failed, token);
+                return new(StaffActionStatus.Stale);
             }
         }
 
@@ -396,7 +420,7 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
         }
         actor = await access.ResolveAsync(reference, token);
         var stillAllowed = actor is not null && access.Allows(actor, current, permission.Value | StaffPermission.Read);
-        if (!stillAllowed || (workflowCommand is null
+        if (!stillAllowed || (workflowCommand is null && investigationCommand is null
             && Triage.Plan(access, actor!, current, request, locked.SuggestedRoute, owner) is null))
         {
             await transaction.RollbackAsync(token);
@@ -422,33 +446,6 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
             await transaction.CommitAsync(token);
             return new(status, assignment);
         }
-    }
-
-    public async Task<IResult> GuardEvidenceUploadAsync(Guid? reference, Guid caseId, HttpRequest request,
-        IStaffEvidenceUpload? upload, CancellationToken token)
-    {
-        var result = await GuardStaffWriteAsync(reference, caseId, StaffPermission.WriteEvidence, "evidence_upload",
-            expectedRevision: null, async (transaction, cancellationToken) =>
-            {
-                if (upload is null)
-                {
-                    return null;
-                }
-                var staged = await upload.StageAsync(caseId, request, transaction, cancellationToken);
-                return staged is { EvidenceId: var evidenceId, Status: StaffEvidenceStatus.Pending or StaffEvidenceStatus.Available }
-                    && evidenceId != Guid.Empty ? staged : null;
-            }, token);
-
-        return result.Status switch
-        {
-            StaffActionStatus.Applied => Results.Accepted(value: new
-            {
-                result.Receipt!.EvidenceId, Status = result.Receipt.Status.ToString().ToLowerInvariant()
-            }),
-            StaffActionStatus.Unavailable => ApiErrors.CaseUnavailable(),
-            StaffActionStatus.Stale => Results.Conflict(new ApiError("case_revision_conflict")),
-            _ => Results.Json(new ApiError("evidence_unavailable"), statusCode: 503)
-        };
     }
 
     internal async Task<(StaffActionStatus Status, TReceipt? Receipt)> GuardStaffWriteAsync<TReceipt>(Guid? reference,
@@ -559,7 +556,8 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
         var scope = await LockStaffScopeAsync(connection, transaction, reference.CaseId, write: false, cancellationToken);
         var membership = await StaffAccessPolicy.ResolveAsync(StaffAccess.ActorReference(actor), cancellationToken);
         return scope is not null && membership is not null
-            && StaffAccessPolicy.Allows(membership, scope, StaffPermission.Read | StaffPermission.ReadEvidence);
+            && StaffAccessPolicy.Allows(membership, scope, StaffPermission.Read | StaffPermission.ReadEvidence)
+            && await EvidenceStore.IsAvailableAsync(transaction, reference, cancellationToken);
     }
 
     public async ValueTask AppendAsync(RestrictedAuditEvent entry, CancellationToken cancellationToken) =>

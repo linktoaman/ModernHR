@@ -6,7 +6,10 @@ namespace HRConnect.Grievance.Cases;
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record StaffActionRequest(string? Action, long? ExpectedRevision, Guid? RetryToken,
     string? Queue = null, string? Priority = null, Guid? Owner = null, string? Complexity = null,
-    string? InternalResolution = null);
+    string? InternalResolution = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Text = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? TaskId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Completed = null);
 
 internal abstract record WorkflowCommand;
 internal sealed record AcknowledgeCase : WorkflowCommand;
@@ -20,12 +23,13 @@ internal static class StaffActionsApi
         "acknowledge" => StaffPermission.Acknowledge,
         "classify" => StaffPermission.Classify,
         "close" => StaffPermission.Close,
-        _ => Triage.Permission(action)
+        _ => Triage.Permission(action) ?? Investigation.Permission(action)
     };
 
     public static WorkflowCommand? ParseWorkflow(StaffActionRequest request) => request switch
     {
-        { Queue: not null } or { Priority: not null } or { Owner: not null } => null,
+        { Queue: not null } or { Priority: not null } or { Owner: not null }
+            or { Text: not null } or { TaskId: not null } or { Completed: not null } => null,
         { Action: "acknowledge", Complexity: null, InternalResolution: null } => new AcknowledgeCase(),
         { Action: "classify", Complexity: { Length: > 0 and <= 128 } complexity, InternalResolution: null }
             when !string.IsNullOrWhiteSpace(complexity) && !complexity.Contains('\0') => new ClassifyCase(complexity),
