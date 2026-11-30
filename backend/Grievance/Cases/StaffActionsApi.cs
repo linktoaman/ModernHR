@@ -1,0 +1,53 @@
+using System.Text.Json.Serialization;
+using HRConnect.Grievance.Security;
+
+namespace HRConnect.Grievance.Cases;
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record StaffActionRequest(string? Action, long? ExpectedRevision, Guid? RetryToken,
+    string? Queue = null, string? Priority = null, Guid? Owner = null, string? Complexity = null,
+    string? InternalResolution = null);
+
+internal abstract record WorkflowCommand;
+internal sealed record AcknowledgeCase : WorkflowCommand;
+internal sealed record ClassifyCase(string Complexity) : WorkflowCommand;
+internal sealed record CloseCase(string InternalResolution) : WorkflowCommand;
+
+internal static class StaffActionsApi
+{
+    public static StaffPermission? Permission(string? action) => action switch
+    {
+        "acknowledge" => StaffPermission.Acknowledge,
+        "classify" => StaffPermission.Classify,
+        "close" => StaffPermission.Close,
+        _ => Triage.Permission(action)
+    };
+
+    public static WorkflowCommand? ParseWorkflow(StaffActionRequest request) => request switch
+    {
+        { Queue: not null } or { Priority: not null } or { Owner: not null } => null,
+        { Action: "acknowledge", Complexity: null, InternalResolution: null } => new AcknowledgeCase(),
+        { Action: "classify", Complexity: { Length: > 0 and <= 128 } complexity, InternalResolution: null }
+            when !string.IsNullOrWhiteSpace(complexity) && !complexity.Contains('\0') => new ClassifyCase(complexity),
+        { Action: "close", Complexity: null, InternalResolution: { Length: > 0 and <= 16000 } resolution }
+            when !string.IsNullOrWhiteSpace(resolution) && !resolution.Contains('\0') => new CloseCase(resolution.Trim()),
+        _ => null
+    };
+
+    public static void MapStaffActions(this RouteGroupBuilder staff) =>
+        staff.MapPost("/cases/{caseId:guid}/actions", (HttpContext context, Guid caseId, StaffActionRequest request) =>
+            StaffQueueApi.WithRuntimeAsync(context, async store =>
+            {
+                var result = await store.ApplyStaffActionAsync(StaffAccess.ActorReference(context.User), caseId,
+                    request, context.RequestAborted);
+                return result.Status switch
+                {
+                    StaffActionStatus.Applied when result.Assignment is not null => Results.Ok(result.Assignment),
+                    StaffActionStatus.Applied => Results.NoContent(),
+                    StaffActionStatus.Invalid => Results.BadRequest(new ApiError("invalid_action")),
+                    StaffActionStatus.Stale => Results.Conflict(new ApiError("case_revision_conflict")),
+                    StaffActionStatus.RetryConflict => Results.Conflict(new ApiError("retry_conflict")),
+                    _ => ApiErrors.CaseUnavailable()
+                };
+            }));
+}

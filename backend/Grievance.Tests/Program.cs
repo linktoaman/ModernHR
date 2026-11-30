@@ -9,6 +9,8 @@ await IntakeTests.ValidationLeavesNoCaseAsync();
 await IntakeTests.InterruptedConflictSubmissionResumesAsync();
 StaffAccessTests.UnassignedFallbackAndAssignmentRequireCurrentScope();
 StaffAccessTests.ConflictTransferRevokesFormerScope();
+WorkflowTests.DeadlinesFollowVersionedRules();
+WorkflowTests.ClosureProducesAnAtomicChangeAndBlocksSend();
 
 /// <summary>3cb8b2bb37814f13b94bd422f10d71c5 / TASK-001 / AC-002: activation requires a complete reviewed configuration and ready integrations.</summary>
 static void PilotRequiresConfigurationAndIntegration()

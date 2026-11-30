@@ -22,7 +22,7 @@ public interface ICaseStore
     Task<IReadOnlyList<EmployeeCase>> ListAsync(Guid[] caseIds, CancellationToken token);
 }
 
-internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, StaffAccess? staffAccess = null)
+internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePolicy deadlines, StaffAccess? staffAccess = null)
     : ICaseStore, ICaseEvidenceAccess, IRestrictedAudit
 {
     public async Task<StagedCase?> FindRetryAsync(byte[] retryKey, CancellationToken token)
@@ -42,12 +42,15 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, StaffAccess
         DateTimeOffset submittedAt, string policyVersion, string policyStamp, IntakeDecision decision, string status,
         string guidance, CancellationToken token)
     {
+        var timing = deadlines.Start(new(submittedAt, policyVersion, decision.CategoryId, decision.Mode.Id));
         await using var command = dataSource.CreateCommand("""
             INSERT INTO case_data.case_record (case_id, retry_key, fingerprint, submitted_at, policy_version,
                 policy_stamp, mode, named, category_id, answers, flags, conflict, suggested_route, planned_queue,
-                planned_grant, employee_status, employee_guidance)
+                planned_grant, employee_status, employee_guidance, workflow_policy_version, measurement_eligible,
+                acknowledgment_due_at)
             VALUES (@case_id, @retry_key, @fingerprint, @submitted_at, @policy_version, @policy_stamp, @mode, @named,
-                @category_id, @answers, @flags, @conflict, @suggested_route, @planned_queue, @planned_grant, @status, @guidance)
+                @category_id, @answers, @flags, @conflict, @suggested_route, @planned_queue, @planned_grant, @status,
+                @guidance, @version, @eligible, @due)
             ON CONFLICT (retry_key) DO NOTHING
             """);
         command.Parameters.AddWithValue("case_id", caseId);
@@ -67,6 +70,9 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, StaffAccess
         command.Parameters.AddWithValue("planned_grant", decision.InitialAccess.Grant);
         command.Parameters.AddWithValue("status", status);
         command.Parameters.AddWithValue("guidance", guidance);
+        command.Parameters.AddWithValue("version", timing.PolicyVersion);
+        command.Parameters.AddWithValue("eligible", timing.MeasurementEligible);
+        command.Parameters.AddWithValue("due", timing.AcknowledgmentDueAt);
         await command.ExecuteNonQueryAsync(token);
 
         return await FindRetryAsync(retryKey, token) ?? throw new InvalidOperationException("Case reservation unavailable.");
@@ -74,16 +80,45 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, StaffAccess
 
     public async Task ActivateAsync(Guid caseId, ReporterLink link, CancellationToken token)
     {
-        await using var command = dataSource.CreateCommand("""
+        await using var connection = await dataSource.OpenConnectionAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var lookup = new NpgsqlCommand("""
+            SELECT submitted_at, policy_version, category_id, mode,
+                workflow_policy_version, measurement_eligible, acknowledgment_due_at, acknowledged_at, complexity,
+                resolution_due_at, resolved_at, closed_at
+            FROM case_data.case_record
+            WHERE case_id = @case_id AND committed_at IS NULL FOR UPDATE
+            """, connection, transaction);
+        lookup.Parameters.AddWithValue("case_id", caseId);
+        WorkflowSubmission submission;
+        TimingFacts? timing;
+        await using (var reader = await lookup.ExecuteReaderAsync(token))
+        {
+            if (!await reader.ReadAsync(token))
+            {
+                return;
+            }
+            submission = ReadSubmission(reader, 0);
+            timing = ReadTiming(reader, 4);
+        }
+
+        if (timing is null)
+        {
+            throw new WorkflowPolicyUnavailableException();
+        }
+        await using var command = new NpgsqlCommand("""
             UPDATE case_data.case_record
             SET reporter_reference = @reference, named_label = @label, current_queue = planned_queue,
                 current_grant = planned_grant, committed_at = clock_timestamp()
             WHERE case_id = @case_id AND committed_at IS NULL
-            """);
+            """, connection, transaction);
         command.Parameters.AddWithValue("case_id", caseId);
         command.Parameters.AddWithValue("reference", link.ReporterReference);
         command.Parameters.AddWithValue("label", NpgsqlDbType.Text, (object?)link.NamedLabel ?? DBNull.Value);
         await command.ExecuteNonQueryAsync(token);
+        await AppendWorkflowEventAsync(transaction, caseId, 0, WorkflowEvent.Record(WorkflowEventKind.Submitted,
+            submission.SubmittedAt, timing), token);
+        await transaction.CommitAsync(token);
     }
 
     public async Task<EmployeeCase?> ReadAsync(Guid caseId, CancellationToken token) =>
@@ -126,7 +161,9 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, StaffAccess
 
         await using var command = dataSource.CreateCommand("""
             WITH authorized AS MATERIALIZED (
-                SELECT case_id, current_queue, owner_reference, category_id, staff_priority, submitted_at, staff_revision
+                SELECT case_id, current_queue, owner_reference, category_id, staff_priority, submitted_at, staff_revision,
+                    workflow_policy_version, measurement_eligible, acknowledgment_due_at, acknowledged_at, complexity,
+                    resolution_due_at, resolved_at, closed_at
                 FROM case_data.case_record
                 WHERE committed_at IS NOT NULL AND (closed_at IS NOT NULL) = @closed
                     AND (current_queue, current_grant) IN (SELECT * FROM unnest(@queues, @approved_grants))
@@ -156,6 +193,7 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, StaffAccess
         command.Parameters.AddWithValue("offset", offset);
         command.Parameters.AddWithValue("limit", limit);
         long total = 0;
+        var now = deadlines.Now;
         List<StaffQueueItem> items = [];
         await using (var reader = await command.ExecuteReaderAsync(token))
         {
@@ -165,7 +203,8 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, StaffAccess
                 if (!reader.IsDBNull(1))
                 {
                     items.Add(new(reader.GetGuid(1), reader.GetString(2), Optional<Guid>(reader, 3), reader.GetString(4),
-                        Text(reader, 5), reader.GetFieldValue<DateTimeOffset>(6), reader.GetInt64(7)));
+                        Text(reader, 5), reader.GetFieldValue<DateTimeOffset>(6), reader.GetInt64(7),
+                        ReadTiming(reader, 8) is { } timing ? DeadlinePolicy.Project(timing, now) : null));
                 }
             }
         }
@@ -180,17 +219,23 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, StaffAccess
             {
                 await using var command = new NpgsqlCommand("""
                     SELECT category_id, mode, submitted_at, suggested_route, flags, answers,
-                        CASE WHEN named AND @named_permission THEN named_label END
+                        CASE WHEN named AND @named_permission THEN named_label END,
+                        CASE WHEN @resolution_permission THEN internal_resolution END,
+                        workflow_policy_version, measurement_eligible, acknowledgment_due_at, acknowledged_at, complexity,
+                        resolution_due_at, resolved_at, closed_at
                     FROM case_data.case_record WHERE case_id = @case_id
                     """, transaction.Connection, transaction);
                 command.Parameters.AddWithValue("case_id", caseId);
                 command.Parameters.AddWithValue("named_permission", actor.Has(StaffPermission.ReadNamedReporter));
+                command.Parameters.AddWithValue("resolution_permission", actor.Has(StaffPermission.ReadResolution));
                 await using var reader = await command.ExecuteReaderAsync(cancellationToken);
                 return await reader.ReadAsync(cancellationToken)
                     ? new StaffDetail(caseId, scope.Queue.Queue, scope.Owner, scope.Priority, scope.Revision, scope.Closed,
                         scope.Conflict, reader.GetString(0), reader.GetString(1), reader.GetFieldValue<DateTimeOffset>(2),
                         Text(reader, 3), reader.GetFieldValue<string[]>(4),
-                        JsonSerializer.Deserialize<Dictionary<string, string>>(reader.GetString(5))!, Text(reader, 6))
+                        JsonSerializer.Deserialize<Dictionary<string, string>>(reader.GetString(5))!, Text(reader, 6),
+                        ReadTiming(reader, 8) is { } timing ? DeadlinePolicy.Project(timing, deadlines.Now) : null,
+                        Text(reader, 7))
                     : null;
             }, token);
 
@@ -220,7 +265,7 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, StaffAccess
         var locked = await LockStaffCaseAsync(connection, transaction, caseId, write: true, token);
         var access = StaffAccessPolicy;
         var actor = await access.ResolveAsync(reference, token);
-        var permission = Triage.Permission(request.Action);
+        var permission = StaffActionsApi.Permission(request.Action);
         var current = locked?.Scope;
         if (current is null || actor is null || !access.Allows(actor, current, StaffPermission.Read)
             || (permission is { } required && !access.Allows(actor, current, required)))
@@ -246,22 +291,63 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, StaffAccess
                     ? StaffActionStatus.Applied : StaffActionStatus.RetryConflict);
             }
         }
-        if (request.ExpectedRevision != current.Revision || current.Closed)
+        if (!WorkflowEvents.CanWrite(current.Closed, current.Revision, request.ExpectedRevision))
         {
             return await FinishAsync(StaffActionStatus.Stale);
         }
 
         var owner = request.Owner is { } ownerReference && ownerReference != Guid.Empty
             && request.Action is "assign" or "reportConflict" ? await access.ResolveAsync(ownerReference, token) : null;
-        if (Triage.Plan(access, actor, current, request, locked!.SuggestedRoute, owner) is not { } next)
+        var workflowCommand = StaffActionsApi.ParseWorkflow(request);
+        var timing = locked!.Timing;
+        var now = deadlines.Now;
+        WorkflowChange? workflow = null;
+        StaffCaseScope next;
+        if (workflowCommand is not null)
+        {
+            if (timing is null)
+            {
+                throw new WorkflowPolicyUnavailableException();
+            }
+            if ((workflowCommand is AcknowledgeCase && timing.AcknowledgedAt is not null)
+                || (workflowCommand is ClassifyCase classification && classification.Complexity == timing.Complexity))
+            {
+                return await FinishAsync(StaffActionStatus.Stale);
+            }
+            workflow = WorkflowEvents.Apply(workflowCommand, locked.Submission, timing, deadlines, now);
+            if (workflow is null)
+            {
+                return await FinishAsync(StaffActionStatus.Invalid);
+            }
+            next = current with { Revision = current.Revision + 1, Closed = workflow.Facts.ClosedAt is not null };
+        }
+        else if (Triage.Plan(access, actor, current, request, locked.SuggestedRoute, owner) is { } triaged)
+        {
+            next = triaged;
+            var routingChanged = next.Queue != current.Queue;
+            var ownerChanged = next.Owner != current.Owner;
+            if (timing is not null && (routingChanged || ownerChanged))
+            {
+                var reassigned = timing.Complexity is { } complexity
+                    ? deadlines.RecomputeResolution(locked.Submission, timing, complexity, now, routingChanged, ownerChanged)
+                    : timing;
+                workflow = new(reassigned, [WorkflowEvent.Record(WorkflowEventKind.Reassigned, now, reassigned)]);
+            }
+        }
+        else
         {
             return await FinishAsync(StaffActionStatus.Invalid);
         }
+        timing = workflow?.Facts ?? timing;
 
         await using (var update = new NpgsqlCommand("""
             UPDATE case_data.case_record SET current_queue = @queue, current_grant = @grant, owner_reference = @owner,
                 conflict = @conflict, former_grant = @former_grant, explicit_staff = @explicit_staff,
-                former_staff = @former_staff, staff_priority = @priority, staff_revision = @next_revision
+                former_staff = @former_staff, staff_priority = @priority, staff_revision = @next_revision,
+                acknowledged_at = @acknowledged_at, complexity = @complexity, resolution_due_at = @resolution_due_at,
+                resolved_at = @resolved_at, closed_at = @closed_at, internal_resolution = @internal_resolution,
+                employee_status = COALESCE(@employee_status, employee_status),
+                employee_guidance = COALESCE(@employee_guidance, employee_guidance)
             WHERE case_id = @case_id AND staff_revision = @revision AND closed_at IS NULL
             """, connection, transaction))
         {
@@ -276,10 +362,23 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, StaffAccess
             update.Parameters.AddWithValue("priority", NpgsqlDbType.Text, (object?)next.Priority ?? DBNull.Value);
             update.Parameters.AddWithValue("next_revision", next.Revision);
             update.Parameters.AddWithValue("revision", request.ExpectedRevision.Value);
+            AddNullable(update, "acknowledged_at", NpgsqlDbType.TimestampTz, timing?.AcknowledgedAt);
+            AddNullable(update, "complexity", NpgsqlDbType.Text, timing?.Complexity);
+            AddNullable(update, "resolution_due_at", NpgsqlDbType.TimestampTz, timing?.ResolutionDueAt);
+            AddNullable(update, "resolved_at", NpgsqlDbType.TimestampTz, timing?.ResolvedAt);
+            AddNullable(update, "closed_at", NpgsqlDbType.TimestampTz, timing?.ClosedAt);
+            AddNullable(update, "internal_resolution", NpgsqlDbType.Text, workflow?.InternalResolution);
+            AddNullable(update, "employee_status", NpgsqlDbType.Text, workflow?.EmployeeStatus?.Status);
+            AddNullable(update, "employee_guidance", NpgsqlDbType.Text, workflow?.EmployeeStatus?.Guidance);
             if (await update.ExecuteNonQueryAsync(token) != 1)
             {
                 return await FinishAsync(StaffActionStatus.Stale);
             }
+        }
+
+        foreach (var entry in workflow?.Events ?? [])
+        {
+            await AppendWorkflowEventAsync(transaction, caseId, next.Revision, entry, token);
         }
 
         await using (var retry = new NpgsqlCommand("""
@@ -297,7 +396,8 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, StaffAccess
         }
         actor = await access.ResolveAsync(reference, token);
         var stillAllowed = actor is not null && access.Allows(actor, current, permission.Value | StaffPermission.Read);
-        if (!stillAllowed || Triage.Plan(access, actor!, current, request, locked.SuggestedRoute, owner) is null)
+        if (!stillAllowed || (workflowCommand is null
+            && Triage.Plan(access, actor!, current, request, locked.SuggestedRoute, owner) is null))
         {
             await transaction.RollbackAsync(token);
             await AuditAsync(reference, stillAllowed ? caseId : null, "case_action",
@@ -305,7 +405,8 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, StaffAccess
             return new(stillAllowed ? StaffActionStatus.Invalid : StaffActionStatus.Unavailable);
         }
         var assignment = access.Allows(actor!, next, StaffPermission.Read)
-            ? new StaffAssignment(caseId, next.Queue.Queue, next.Owner, next.Priority, next.Revision) : null;
+            ? new StaffAssignment(caseId, next.Queue.Queue, next.Owner, next.Priority, next.Revision, next.Closed,
+                timing is not null ? DeadlinePolicy.Project(timing, now) : null) : null;
         return await FinishAsync(StaffActionStatus.Applied, request.Action, assignment);
 
         async Task<StaffActionResult> FinishAsync(StaffActionStatus status, string? committedAction = null,
@@ -364,7 +465,7 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, StaffAccess
             await transaction.CommitAsync(token);
             return (StaffActionStatus.Unavailable, null);
         }
-        if (scope!.Closed || (expectedRevision is not null && scope.Revision != expectedRevision))
+        if (!WorkflowEvents.CanWrite(scope!.Closed, scope.Revision, expectedRevision))
         {
             await AuditAsync(reference, caseId, auditAction, AuditResult.Failed, token, connection, transaction);
             await transaction.CommitAsync(token);
@@ -385,13 +486,7 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, StaffAccess
             return (StaffActionStatus.Invalid, null);
         }
 
-        await using var advance = new NpgsqlCommand("""
-            UPDATE case_data.case_record SET staff_revision = staff_revision + 1
-            WHERE case_id = @case_id AND staff_revision = @revision AND closed_at IS NULL
-            """, connection, transaction);
-        advance.Parameters.AddWithValue("case_id", caseId);
-        advance.Parameters.AddWithValue("revision", scope.Revision);
-        if (await advance.ExecuteNonQueryAsync(token) != 1)
+        if (!await AdvanceOpenRevisionAsync(transaction, caseId, scope.Revision, token))
         {
             return (StaffActionStatus.Stale, null);
         }
@@ -403,6 +498,57 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, StaffAccess
         async ValueTask<bool> StillAllowedAsync() =>
             scope is not null && await StaffAccessPolicy.ResolveAsync(reference, token) is { } actor
             && StaffAccessPolicy.Allows(actor, scope, permission);
+    }
+
+    internal async Task<(StaffActionStatus Status, TReceipt? Receipt)> GuardEmployeeMessageWriteAsync<TReceipt>(
+        Guid caseId, Func<CancellationToken, Task<bool>> ownsCase,
+        Func<NpgsqlTransaction, CancellationToken, Task<TReceipt?>> stage, CancellationToken token) where TReceipt : class
+    {
+        if (!await ownsCase(token))
+        {
+            return (StaffActionStatus.Unavailable, null);
+        }
+
+        await using var connection = await dataSource.OpenConnectionAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        var scope = await LockStaffScopeAsync(connection, transaction, caseId, write: true, token);
+        if (scope is null || !await ownsCase(token))
+        {
+            return (StaffActionStatus.Unavailable, null);
+        }
+        if (!WorkflowEvents.CanWrite(scope.Closed, scope.Revision, expectedRevision: null))
+        {
+            return (StaffActionStatus.Stale, null);
+        }
+
+        var receipt = await stage(transaction, token);
+        if (!await ownsCase(token))
+        {
+            return (StaffActionStatus.Unavailable, null);
+        }
+        if (receipt is null)
+        {
+            return (StaffActionStatus.Invalid, null);
+        }
+        if (!await AdvanceOpenRevisionAsync(transaction, caseId, scope.Revision, token))
+        {
+            return (StaffActionStatus.Stale, null);
+        }
+
+        await transaction.CommitAsync(token);
+        return (StaffActionStatus.Applied, receipt);
+    }
+
+    private static async Task<bool> AdvanceOpenRevisionAsync(NpgsqlTransaction transaction, Guid caseId, long revision,
+        CancellationToken token)
+    {
+        await using var advance = new NpgsqlCommand("""
+            UPDATE case_data.case_record SET staff_revision = staff_revision + 1
+            WHERE case_id = @case_id AND staff_revision = @revision AND closed_at IS NULL
+            """, transaction.Connection, transaction);
+        advance.Parameters.AddWithValue("case_id", caseId);
+        advance.Parameters.AddWithValue("revision", revision);
+        return await advance.ExecuteNonQueryAsync(token) == 1;
     }
 
     public async ValueTask<bool> CanReadAsync(ClaimsPrincipal actor, CaseEvidenceReference reference,
@@ -431,7 +577,10 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, StaffAccess
     {
         const string query = """
             SELECT current_queue, current_grant, owner_reference, conflict, former_grant, explicit_staff,
-                former_staff, staff_priority, staff_revision, closed_at IS NOT NULL, suggested_route
+                former_staff, staff_priority, staff_revision, closed_at IS NOT NULL, suggested_route,
+                submitted_at, policy_version, category_id, mode,
+                workflow_policy_version, measurement_eligible, acknowledgment_due_at, acknowledged_at, complexity,
+                resolution_due_at, resolved_at, closed_at
             FROM case_data.case_record WHERE case_id = @case_id AND committed_at IS NOT NULL
             """;
         await using var command = new NpgsqlCommand(query + (write ? " FOR UPDATE" : " FOR SHARE"), connection, transaction);
@@ -439,8 +588,43 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, StaffAccess
         await using var reader = await command.ExecuteReaderAsync(token);
         return await reader.ReadAsync(token) ? new(new(new(reader.GetString(0), reader.GetString(1)),
             Optional<Guid>(reader, 2), reader.GetBoolean(3), Text(reader, 4), reader.GetFieldValue<Guid[]>(5),
-            reader.GetFieldValue<Guid[]>(6), Text(reader, 7), reader.GetInt64(8), reader.GetBoolean(9)), Text(reader, 10)) : null;
+            reader.GetFieldValue<Guid[]>(6), Text(reader, 7), reader.GetInt64(8), reader.GetBoolean(9)), Text(reader, 10),
+            ReadSubmission(reader, 11), ReadTiming(reader, 15)) : null;
     }
+
+    private static WorkflowSubmission ReadSubmission(NpgsqlDataReader reader, int start) =>
+        new(reader.GetFieldValue<DateTimeOffset>(start), reader.GetString(start + 1), reader.GetString(start + 2),
+            reader.GetString(start + 3));
+
+    private static TimingFacts? ReadTiming(NpgsqlDataReader reader, int start) => reader.IsDBNull(start) ? null
+        : new(reader.GetString(start), reader.GetBoolean(start + 1), reader.GetFieldValue<DateTimeOffset>(start + 2),
+            Optional<DateTimeOffset>(reader, start + 3), Text(reader, start + 4),
+            Optional<DateTimeOffset>(reader, start + 5), Optional<DateTimeOffset>(reader, start + 6),
+            Optional<DateTimeOffset>(reader, start + 7));
+
+    private static async Task AppendWorkflowEventAsync(NpgsqlTransaction transaction, Guid caseId, long revision,
+        WorkflowEvent entry, CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO case_data.workflow_event (event_id, case_id, case_revision, kind, occurred_at, workflow_policy_version,
+                measurement_eligible, acknowledgment_due_at, complexity, resolution_due_at)
+            VALUES (@event_id, @case_id, @revision, @kind, @at, @version, @eligible, @ack_due, @complexity, @resolution_due)
+            """, transaction.Connection, transaction);
+        command.Parameters.AddWithValue("event_id", entry.EventId);
+        command.Parameters.AddWithValue("case_id", caseId);
+        command.Parameters.AddWithValue("revision", revision);
+        command.Parameters.AddWithValue("kind", entry.Kind.ToString());
+        command.Parameters.AddWithValue("at", entry.OccurredAt);
+        command.Parameters.AddWithValue("version", entry.Facts.PolicyVersion);
+        command.Parameters.AddWithValue("eligible", entry.Facts.MeasurementEligible);
+        command.Parameters.AddWithValue("ack_due", entry.Facts.AcknowledgmentDueAt);
+        AddNullable(command, "complexity", NpgsqlDbType.Text, entry.Facts.Complexity);
+        AddNullable(command, "resolution_due", NpgsqlDbType.TimestampTz, entry.Facts.ResolutionDueAt);
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    private static void AddNullable(NpgsqlCommand command, string name, NpgsqlDbType type, object? value) =>
+        command.Parameters.AddWithValue(name, type, value ?? DBNull.Value);
 
     private async Task AuditAsync(Guid? actor, Guid? resource, string action, AuditResult result, CancellationToken token,
         NpgsqlConnection? connection = null, NpgsqlTransaction? transaction = null)
@@ -471,5 +655,6 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, StaffAccess
     private static TValue? Optional<TValue>(NpgsqlDataReader reader, int ordinal) where TValue : struct =>
         reader.IsDBNull(ordinal) ? null : reader.GetFieldValue<TValue>(ordinal);
 
-    private sealed record LockedStaffCase(StaffCaseScope Scope, string? SuggestedRoute);
+    private sealed record LockedStaffCase(StaffCaseScope Scope, string? SuggestedRoute, WorkflowSubmission Submission,
+        TimingFacts? Timing);
 }

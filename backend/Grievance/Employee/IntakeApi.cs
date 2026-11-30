@@ -100,7 +100,7 @@ public static class IntakeApi
                 services.GetRequiredService<TimeProvider>()));
         }
         catch (Exception exception) when (exception is NpgsqlException or HttpRequestException
-            or System.Text.Json.JsonException or TimeoutException
+            or System.Text.Json.JsonException or TimeoutException or WorkflowPolicyUnavailableException
             || (exception is OperationCanceledException && !context.RequestAborted.IsCancellationRequested))
         {
             return Error("intake_unavailable", 503);
