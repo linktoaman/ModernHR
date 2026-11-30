@@ -1,3 +1,4 @@
+using HRConnect.Grievance.Cases;
 using HRConnect.Grievance.Employee;
 using HRConnect.Grievance.Security;
 
@@ -11,6 +12,7 @@ public static class GrievanceHost
         builder.Logging.ClearProviders();
         builder.Services.AddWorkspaceSecurity(builder.Configuration);
         builder.Services.AddEmployeeIntake(builder.Configuration);
+        builder.Services.AddStaffQueues(builder.Configuration);
         registerApprovedAdapters?.Invoke(builder);
 
         var app = builder.Build();
@@ -29,8 +31,9 @@ public static class GrievanceHost
         var employee = api.MapGroup("/employee").RequireAuthorization(WorkspacePolicies.Employee);
         employee.MapGet("/", () => TypedResults.NoContent());
         employee.MapEmployeeIntake();
-        api.MapGroup("/staff").RequireAuthorization(WorkspacePolicies.Staff)
-            .MapGet("/", () => TypedResults.NoContent());
+        var staff = api.MapGroup("/staff").RequireAuthorization(WorkspacePolicies.Staff);
+        staff.MapGet("/", () => TypedResults.NoContent());
+        staff.MapStaffQueues();
         api.MapGroup("/oversight").RequireAuthorization(WorkspacePolicies.Oversight)
             .MapGet("/", () => TypedResults.NoContent());
         return app;
