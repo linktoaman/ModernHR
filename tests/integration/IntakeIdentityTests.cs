@@ -108,7 +108,14 @@ static async Task<string[]> Reenter(IntakeFixture fixture, string receipt)
     var denied = await Reply(fixture.Request($"cases/{caseId}", "other"), HttpStatusCode.NotFound);
     var absent = await Reply(fixture.Request($"cases/{Guid.NewGuid()}", "other"), HttpStatusCode.NotFound);
     var otherList = await Reply(fixture.Request("cases", "other"), HttpStatusCode.OK);
-    Ensure(returned == receipt && list.Contains(caseId.ToString()) && denied == absent && otherList == "[]",
+    using var detail = JsonDocument.Parse(returned);
+    using var submission = JsonDocument.Parse(receipt);
+    using var summary = JsonDocument.Parse(list);
+    Ensure(ReadId(returned) == caseId && detail.RootElement.GetProperty("canCompose").GetBoolean()
+        && detail.RootElement.GetProperty("status").GetString() == submission.RootElement.GetProperty("status").GetString()
+        && detail.RootElement.GetProperty("messages").GetArrayLength() == 0
+        && summary.RootElement.EnumerateArray().Any(item => item.GetProperty("caseId").GetGuid() == caseId)
+        && !summary.RootElement[0].TryGetProperty("guidance", out _) && denied == absent && otherList == "[]",
         "Owner reads and lists must succeed, and wrong-owner denial must match the missing envelope.");
     return [returned, list, denied, otherList];
 }
@@ -429,6 +436,10 @@ internal sealed class CaseMemory(Faults faults) : ICaseStore
 
     public Task<EmployeeCase?> ReadAsync(Guid caseId, CancellationToken token) =>
         Task.FromResult(Rows.Values.SingleOrDefault(row => row.Id == caseId && row.Link is not null)?.Receipt);
+
+    public async Task<TrackerDetail?> ReadTrackerAsync(Guid caseId, CancellationToken token) =>
+        await ReadAsync(caseId, token) is { } item ? new(item.CaseId, item.CategoryId, item.Status, item.Mode,
+            item.SubmittedAt, new(item.SubmittedAt, null, null), [], true, null) : null;
 
     public Task<IReadOnlyList<EmployeeCase>> ListAsync(Guid[] caseIds, CancellationToken token) =>
         Task.FromResult<IReadOnlyList<EmployeeCase>>(Rows.Values.Where(row => row.Link is not null && caseIds.Contains(row.Id))

@@ -8,6 +8,28 @@ using Microsoft.AspNetCore.Http;
 
 internal static class IntakeTests
 {
+    /// <summary>ab71633e3b9745a5a5742419a59990ca / TASK-001 / AC-001: tracker reads require the current eligible owner and list output omits receipt guidance.</summary>
+    public static async Task TrackerRequiresCurrentOwnerAsync()
+    {
+        var (creation, store, identity) = Setup();
+        var owner = Employee();
+        var receipt = (await creation.SubmitAsync(owner, Input("yes"), default)).Receipt
+            ?? throw new InvalidOperationException("Synthetic case did not commit.");
+        var tracker = new TrackerProjection(store, identity);
+        Assert(await tracker.ReadAsync(owner, receipt.CaseId, default) is { CanCompose: true }
+            && (await tracker.ListAsync(owner, default))?.Single().CaseId == receipt.CaseId,
+            "The eligible owner can read the case and list it.");
+        Assert(!JsonSerializer.Serialize(await tracker.ListAsync(owner, default)).Contains(receipt.Guidance),
+            "The list must omit receipt guidance.");
+        Assert(await tracker.ReadAsync(Employee(), receipt.CaseId, default) is null
+            && await tracker.ReadAsync(new DefaultHttpContext(), receipt.CaseId, default) is null,
+            "Another employee and an unauthenticated request must not get the projection.");
+        identity.Eligible = false;
+        Assert(await tracker.ReadAsync(owner, receipt.CaseId, default) is null
+            && await tracker.ListAsync(owner, default) is null && !await tracker.OwnsAsync(owner, receipt.CaseId, default),
+            "Losing eligibility must prevent reads and sends even when the ownership link remains.");
+    }
+
     /// <summary>b787f3d5b5b6414a862a7ce9e83f9693 / TASK-002 / AC-003: stale, missing and invalid applicable answers never stage or link a case or return a receipt.</summary>
     public static async Task ValidationLeavesNoCaseAsync()
     {
@@ -147,6 +169,10 @@ internal static class IntakeTests
         public async Task<EmployeeCase?> ReadAsync(Guid caseId, CancellationToken token) =>
             (await ListAsync([caseId], token)).SingleOrDefault();
 
+        public async Task<TrackerDetail?> ReadTrackerAsync(Guid caseId, CancellationToken token) =>
+            await ReadAsync(caseId, token) is { } item ? new(item.CaseId, item.CategoryId, item.Status, item.Mode,
+                item.SubmittedAt, new(item.SubmittedAt, null, null), [], true, null) : null;
+
         public Task<IReadOnlyList<EmployeeCase>> ListAsync(Guid[] caseIds, CancellationToken token) =>
             Task.FromResult<IReadOnlyList<EmployeeCase>>(_reservations.Values
                 .Where(value => value.Stage.Committed && caseIds.Contains(value.Stage.CaseId))
@@ -160,13 +186,16 @@ internal static class IntakeTests
         public int LinkCalls { get; private set; }
         public bool InterruptNextLink { get; set; }
 
-        public Task<bool> IsEligibleAsync(HttpContext context, CancellationToken token) => Task.FromResult(true);
+        public bool Eligible { get; set; } = true;
+
+        public Task<bool> IsEligibleAsync(HttpContext context, CancellationToken token) => Task.FromResult(Eligible);
 
         public Task<bool> OwnsAsync(HttpContext context, Guid caseId, CancellationToken token) =>
-            Task.FromResult(_links.TryGetValue(caseId, out var value) && value.Owner == Actor(context));
+            Task.FromResult(Eligible && _links.TryGetValue(caseId, out var value) && value.Owner == Actor(context));
 
         public Task<Guid[]?> ListOwnedAsync(HttpContext context, CancellationToken token) =>
-            Task.FromResult<Guid[]?>(_links.Where(pair => pair.Value.Owner == Actor(context)).Select(pair => pair.Key).ToArray());
+            Task.FromResult<Guid[]?>(Eligible
+                ? _links.Where(pair => pair.Value.Owner == Actor(context)).Select(pair => pair.Key).ToArray() : null);
 
         public Task<ReporterLink?> LinkAsync(HttpContext context, Guid caseId, bool named, CancellationToken token)
         {
