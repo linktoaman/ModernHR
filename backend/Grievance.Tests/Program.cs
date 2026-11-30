@@ -7,6 +7,15 @@ await CopiedEvidenceReferenceDoesNotBypassAccessAsync();
 await EvidenceDeliveryFailsClosedWhenAuditFailsAsync();
 await IntakeTests.ValidationLeavesNoCaseAsync();
 await IntakeTests.InterruptedConflictSubmissionResumesAsync();
+StaffAccessTests.UnassignedFallbackAndAssignmentRequireCurrentScope();
+StaffAccessTests.ConflictTransferRevokesFormerScope();
+await StaffAccessTests.CaseDetailUsesScopedControlsAsync();
+WorkflowTests.DeadlinesFollowVersionedRules();
+WorkflowTests.ClosureProducesAnAtomicChangeAndBlocksSend();
+await EvidenceTests.FailedUploadsPreserveExistingRecordsAsync();
+await EvidenceTests.SameDownloadPathRechecksTransferredScopeAsync();
+StaffLifecycleTests.ConflictAndClosurePolicy();
+await StaffLifecycleTests.RunAsync();
 
 /// <summary>3cb8b2bb37814f13b94bd422f10d71c5 / TASK-001 / AC-002: activation requires a complete reviewed configuration and ready integrations.</summary>
 static void PilotRequiresConfigurationAndIntegration()
@@ -61,7 +70,8 @@ static async Task CopiedEvidenceReferenceDoesNotBypassAccessAsync()
     Assert(audit.Entries is [{ Result: AuditResult.Allowed }, { Result: AuditResult.Denied }, { Result: AuditResult.NotFound }],
         "Denied and unknown retrievals are distinguished only in restricted audit.");
     Assert(audit.Entries.All(entry => entry.ActorReference == actorReference && entry.Action == AuditAction.EvidenceRead
-        && entry.ResourceReference == reference.EvidenceId), "Audit records use only grievance-local references.");
+        && entry.ResourceReference == (entry.Result == AuditResult.Allowed ? reference.EvidenceId : null)),
+        "Audit records use only grievance-local references and omit unverified targets.");
 }
 
 static async Task EvidenceDeliveryFailsClosedWhenAuditFailsAsync()
