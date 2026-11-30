@@ -8,6 +8,10 @@ import {
 import type { AccessFailure, EmployeeCase, IntakePolicy } from './employee/employeeApi';
 import Banner, { LiveStatus } from './shared/ui';
 import WorkspaceShell from './shared/WorkspaceShell';
+import CaseWorkspace from './staff/CaseWorkspace';
+import Queue from './staff/Queue';
+import { loadStaffSession, sections, staffRoutes } from './staff/staffApi';
+import type { QueueKind } from './staff/staffApi';
 
 type WorkspaceRole = 'employee' | 'case-staff' | 'independent-team' | 'oversight';
 
@@ -21,8 +25,6 @@ const overview = { href: '#/workspace', label: 'Overview', title: 'Workplace Gri
 const rolePages = [
   { href: employeeRoutes.grievances, label: 'My grievances', role: 'employee' },
   { href: employeeRoutes.intake, label: 'Submit a grievance', role: 'employee' },
-  { href: '#/case-operations', label: 'Case operations', role: 'case-staff' },
-  { href: '#/independent-queue', label: 'Independent queue', role: 'independent-team' },
   { href: '#/reports', label: 'Reports', role: 'oversight' },
 ] as const;
 
@@ -36,29 +38,54 @@ function subscribeToLocation(notify: () => void) {
 }
 
 function getLocation() {
-  const { hash, pathname } = window.location;
-  return hash || (pathname.startsWith('/employee/') ? `#${pathname}` : '');
+  const { hash, pathname, search } = window.location;
+  if (hash) return hash;
+  if (pathname.startsWith('/staff/')) return `#${pathname}${search}`;
+  return pathname.startsWith('/employee/') ? `#${pathname}` : '';
 }
 
 function getInitialLocation() {
   return '';
 }
 
-export default function App({ session = null }: { session?: AuthenticatedWorkspace | null }) {
+export default function App({ session = null, discoverStaff = false }: {
+  session?: AuthenticatedWorkspace | null;
+  discoverStaff?: boolean;
+}) {
   const location = useSyncExternalStore(subscribeToLocation, getLocation, getInitialLocation);
   const [access, setAccess] = useState<IntakePolicy | AccessFailure>();
   const [committed, setCommitted] = useState<EmployeeCase>();
+  const [transferred, setTransferred] = useState(false);
   const [sessionState, setSessionState] = useState<'active' | 'clearing' | 'signed-out'>('active');
+  const [verifiedStaffKind, setVerifiedStaffKind] = useState<QueueKind>();
   const [company] = useState(() => ({
     signIn: companyEndpoint('signin'), signOut: companyEndpoint('signout'),
   }));
   const isEmployeeRoute = location.startsWith('#/employee/');
+  const isStaffRoute = location.startsWith('#/staff/');
+  const staffCaseMatch = /^#\/staff\/cases\/([^/]+)(?:\/([^/]+))?$/.exec(location);
+  const staffSection = sections.find(({ id }) => id === (staffCaseMatch?.[2] ?? 'triage'))?.id;
+  const injectedStaffKind = session?.roles.includes('independent-team') ? 'independent'
+    : session?.roles.includes('case-staff') ? 'hr' : undefined;
+  const staffKind = session ? injectedStaffKind : verifiedStaffKind;
+  const canUseStaffRoutes = !session || !!injectedStaffKind;
   const receiptMatch = /^#\/employee\/receipt\/([^/]+)$/.exec(location);
   const receiptId = receiptMatch && isCaseId(receiptMatch[1]) ? receiptMatch[1] : undefined;
   const isCaseRoute = /^#\/employee\/cases\/[^/]+$/.test(location);
   const canEndSession = !!(session || company.signOut);
   const canUseEmployeeRoutes = !session || session.roles.includes('employee');
   const policy = canUseEmployeeRoutes && typeof access === 'object' ? access : undefined;
+
+  useEffect(() => {
+    if (!discoverStaff || session || sessionState !== 'active') return undefined;
+    const request = new AbortController();
+    void loadStaffSession(request.signal).then((kind) => {
+      if (!request.signal.aborted) setVerifiedStaffKind(kind);
+    }).catch(() => {
+      if (!request.signal.aborted) setVerifiedStaffKind(undefined);
+    });
+    return () => request.abort();
+  }, [discoverStaff, session, sessionState]);
 
   useEffect(() => {
     if (!isEmployeeRoute || !canUseEmployeeRoutes || sessionState !== 'active') return undefined;
@@ -77,6 +104,7 @@ export default function App({ session = null }: { session?: AuthenticatedWorkspa
       current && next === employeeRoutes.receipt(current.caseId) ? current : undefined
     ));
     if (!next.startsWith('#/employee/')) setAccess(undefined);
+    if (next !== staffRoutes.queue) setTransferred(false);
   }), []);
 
   function denyEmployeeAccess(failure: AccessFailure) {
@@ -88,6 +116,8 @@ export default function App({ session = null }: { session?: AuthenticatedWorkspa
     setSessionState('clearing');
     setCommitted(undefined);
     setAccess(undefined);
+    setTransferred(false);
+    setVerifiedStaffKind(undefined);
     if (session) await session.signOut();
     else if (company.signOut) await endCompanySession(company.signOut);
     setSessionState('signed-out');
@@ -98,12 +128,14 @@ export default function App({ session = null }: { session?: AuthenticatedWorkspa
     if (sessionState !== 'active') return false;
     if (role === 'employee' && isEmployeeRoute) return !!policy;
     return session?.roles.includes(role) || (role === 'employee' && !!policy);
-  })];
+  }), ...(staffKind && sessionState === 'active' ? [{
+    href: staffRoutes.queue, label: staffKind === 'independent' ? 'Independent queue' : 'Case operations',
+  }] : [])];
   const activePage = pages.find(({ href }) => href === location);
   const isOverview = !location || location === overview.href;
   const blocking = sessionState !== 'active';
   const showSignOut = sessionState === 'clearing'
-    || (!blocking && canEndSession && (!!session || !!policy));
+    || (!blocking && canEndSession && (!!session || !!policy || !!staffKind || isStaffRoute));
   let content;
 
   if (sessionState === 'clearing') {
@@ -111,6 +143,21 @@ export default function App({ session = null }: { session?: AuthenticatedWorkspa
   } else if (sessionState === 'signed-out') {
     content = <SignIn outcome="sign-in-required"
       signInUrl={company.signOut ? company.signIn : undefined} />;
+  } else if (isStaffRoute) {
+    if (canUseStaffRoutes && (location === staffRoutes.queue || location === staffRoutes.closed)) {
+      const status = location === staffRoutes.closed ? 'closed' : 'open';
+      content = <Queue key={status} status={status} kind={staffKind}
+        notice={transferred ? 'Case transferred.' : undefined} />;
+    } else if (canUseStaffRoutes && staffCaseMatch && staffSection && isCaseId(staffCaseMatch[1])) {
+      const caseId = staffCaseMatch[1];
+      content = <CaseWorkspace key={`${injectedStaffKind}:${caseId}`} caseId={caseId} section={staffSection}
+        onTransfer={() => {
+          setTransferred(true);
+          window.location.hash = staffRoutes.queue;
+        }} />;
+    } else {
+      content = <Banner title="Case unavailable">This staff workspace area cannot be accessed.</Banner>;
+    }
   } else if (!isEmployeeRoute) {
     content = (
       <>
@@ -118,8 +165,8 @@ export default function App({ session = null }: { session?: AuthenticatedWorkspa
           <h1>{isOverview ? overview.title : (activePage?.label ?? 'Workspace unavailable')}</h1>
           {isOverview && <p>Employee relations workspace</p>}
         </div>
-        {session && isOverview && <p>Choose a workspace area from the navigation.</p>}
-        {!session && !policy && (
+        {(session || staffKind) && isOverview && <p>Choose a workspace area from the navigation.</p>}
+        {!session && !policy && !staffKind && (
           <Banner title="Pilot access unavailable">
             {company.signIn && company.signOut ? (
               <a href={employeeRoutes.signIn}>Employee company sign-in</a>
@@ -168,7 +215,9 @@ export default function App({ session = null }: { session?: AuthenticatedWorkspa
   return (
     <WorkspaceShell
       navigation={pages}
-      activeHref={isOverview ? overview.href : (isCaseRoute ? employeeRoutes.grievances : activePage?.href)}
+      activeHref={isOverview ? overview.href : (
+        isCaseRoute ? employeeRoutes.grievances : isStaffRoute ? staffRoutes.queue : activePage?.href
+      )}
       pageKey={location}
       onSignOut={showSignOut ? signOut : undefined}
     >

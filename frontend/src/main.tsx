@@ -14,6 +14,6 @@ if (!root) {
 
 createRoot(root).render(
   <StrictMode>
-    <App />
+    <App discoverStaff />
   </StrictMode>,
 );

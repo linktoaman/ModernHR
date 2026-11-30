@@ -23,6 +23,7 @@ public interface IApprovedWorkflowPolicy
     bool IsMeasurementEligible(WorkflowSubmission submission);
     DateTimeOffset AcknowledgmentDeadline(WorkflowSubmission submission);
     bool SupportsComplexity(string complexity);
+    IReadOnlyList<string> ApprovedComplexities => [];
     DateTimeOffset ResolutionDeadline(ResolutionDeadlineInput input);
     ClosedEmployeeStatus ClosedStatus(WorkflowSubmission submission);
 }
@@ -55,9 +56,11 @@ internal sealed class DeadlinePolicy(TimeProvider clock, IApprovedWorkflowPolici
             AtDatabasePrecision(rules.AcknowledgmentDeadline(submission)));
     }
 
-    public IApprovedWorkflowPolicy Rules(TimingFacts facts) =>
-        policies?.Find(facts.PolicyVersion) is { } rules && rules.Version == facts.PolicyVersion
-            ? rules : throw new WorkflowPolicyUnavailableException();
+    public IApprovedWorkflowPolicy Rules(TimingFacts facts) => FindRules(facts)
+        ?? throw new WorkflowPolicyUnavailableException();
+
+    public IApprovedWorkflowPolicy? FindRules(TimingFacts facts) =>
+        policies?.Find(facts.PolicyVersion) is { } rules && rules.Version == facts.PolicyVersion ? rules : null;
 
     public TimingFacts RecomputeResolution(WorkflowSubmission submission, TimingFacts facts, string complexity,
         DateTimeOffset at, bool routingChanged = false, bool ownerChanged = false) => facts with

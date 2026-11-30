@@ -34,6 +34,8 @@ public sealed record StaffMembership(bool ActiveCaseStaff, StaffPermission Permi
 public interface ICurrentStaffDirectory
 {
     ValueTask<StaffMembership?> ReadCurrentAsync(Guid actorReference, CancellationToken cancellationToken);
+    ValueTask<IReadOnlyList<Guid>> ListOwnerCandidatesAsync(string queueGrant, CancellationToken cancellationToken) =>
+        ValueTask.FromResult<IReadOnlyList<Guid>>([]);
 }
 
 public sealed class StaffPolicy
@@ -55,7 +57,7 @@ public sealed class StaffPolicy
         && Priorities.Length > 0 && Priorities.All(ValidIdentifier)
         && Priorities.Distinct(StringComparer.Ordinal).Count() == Priorities.Length;
 
-    private static bool ValidIdentifier(string? value) => value is { Length: > 0 and <= 128 }
+    internal static bool ValidIdentifier(string? value) => value is { Length: > 0 and <= 128 }
         && value.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_');
 }
 
@@ -76,6 +78,7 @@ internal sealed class StaffAccess(PilotConfiguration pilot, IntakePolicy intake,
     public bool Ready => directory is not null && intakeRules.IsEffective(pilot) && policy.IsEffective(pilot, intake);
     public QueueAccess Independent => intake.Independent!;
     public IReadOnlyList<QueueAccess> Queues => policy.Queues;
+    public IReadOnlyList<string> Priorities => policy.Priorities;
     public string[] OrdinaryIntakeGrants { get; } = new[] { intake.Triage?.Grant, intake.Fallback?.Grant }
         .OfType<string>().Distinct(StringComparer.Ordinal).ToArray();
     public QueueAccess? FindQueue(string? queue) => policy.Queues.SingleOrDefault(candidate => candidate.Queue == queue);
@@ -100,6 +103,72 @@ internal sealed class StaffAccess(PilotConfiguration pilot, IntakePolicy intake,
 
     public bool CanOwn(StaffActor? owner, StaffCaseScope scope) => owner is not null
         && owner.HasQueue(scope.Queue.Grant) && Allows(owner, scope, StaffPermission.Read);
+
+    public string QueueKind(StaffActor actor) => actor.HasQueue(Independent.Grant)
+        && !Queues.Any(queue => queue != Independent && actor.HasQueue(queue.Grant)) ? "independent" : "hr";
+
+    public async Task<StaffOption[]> OwnerOptionsAsync(StaffCaseScope scope, CancellationToken token)
+    {
+        var candidates = await directory!.ListOwnerCandidatesAsync(scope.Queue.Grant, token);
+        List<StaffOption> approved = [];
+        foreach (var reference in candidates.Where(candidate => candidate != Guid.Empty).Distinct().Order())
+        {
+            if (CanOwn(await ResolveAsync(reference, token), scope))
+            {
+                var id = reference.ToString();
+                approved.Add(new(id, id));
+            }
+        }
+        return [.. approved];
+    }
+
+    public async Task<(string[] Capabilities, StaffOptions Options)> CaseControlsAsync(StaffActor actor,
+        StaffCaseScope scope, string? suggestedRoute, TimingFacts? timing, IApprovedWorkflowPolicy? rules,
+        CancellationToken token)
+    {
+        List<string> capabilities = [];
+        StaffOption[] queues = [], priorities = [], complexities = [];
+        Dictionary<string, StaffOption[]> owners = new(StringComparer.Ordinal);
+        if (!Allows(actor, scope, StaffPermission.Read)) return ([], new(queues, priorities, owners, complexities));
+        if (Allows(actor, scope, StaffPermission.ReadResolution)) capabilities.Add("readResolution");
+        if (scope.Closed) return ([.. capabilities], new(queues, priorities, owners, complexities));
+
+        var destinations = Queues.Where(queue => scope.Conflict == (queue == Independent)
+            && (queue == scope.Queue || actor.HasQueue(queue.Grant))).ToArray();
+        if (Allows(actor, scope, StaffPermission.Triage))
+        {
+            var confirmationQueue = scope.Conflict ? scope.Queue.Queue : suggestedRoute ?? scope.Queue.Queue;
+            if (destinations.Any(queue => queue.Queue == confirmationQueue)) capabilities.Add("confirmTriage");
+            if (destinations.Length > 0) capabilities.Add("changeTriage");
+            queues = destinations.Select(queue => new StaffOption(queue.Queue, queue.Queue)).ToArray();
+            priorities = Priorities.Select(priority => new StaffOption(priority, priority)).ToArray();
+        }
+        if (Allows(actor, scope, StaffPermission.Assign))
+        {
+            capabilities.Add("assign");
+            owners[scope.Queue.Queue] = await OwnerOptionsAsync(scope, token);
+            foreach (var queue in destinations.Where(queue => queue != scope.Queue && queues.Length > 0))
+            {
+                owners[queue.Queue] = await OwnerOptionsAsync(scope with { Queue = queue, Owner = null, ExplicitStaff = [] }, token);
+            }
+        }
+        if (!scope.Conflict && scope.Queue != Independent && Allows(actor, scope, StaffPermission.ReportConflict))
+            capabilities.Add("reportConflict");
+        if (Allows(actor, scope, StaffPermission.WriteInvestigation))
+            capabilities.AddRange(["addNote", "addTask", "setTaskCompletion"]);
+        if (Allows(actor, scope, StaffPermission.WriteEvidence)) capabilities.Add("uploadEvidence");
+        if (timing is { AcknowledgedAt: null } && Allows(actor, scope, StaffPermission.Acknowledge))
+            capabilities.Add("acknowledge");
+        if (rules is not null && Allows(actor, scope, StaffPermission.Classify))
+        {
+            complexities = rules.ApprovedComplexities.Where(StaffPolicy.ValidIdentifier)
+                .Where(rules.SupportsComplexity).Distinct(StringComparer.Ordinal)
+                .Select(complexity => new StaffOption(complexity, complexity)).ToArray();
+            if (complexities.Length > 0) capabilities.Add("classify");
+        }
+        if (rules is not null && Allows(actor, scope, StaffPermission.Close)) capabilities.Add("close");
+        return ([.. capabilities], new(queues, priorities, owners, complexities));
+    }
 
     private static bool Excluded(StaffActor actor, StaffCaseScope scope) =>
         (scope.FormerGrant is not null && actor.HasQueue(scope.FormerGrant))
