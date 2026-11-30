@@ -1,3 +1,6 @@
+import { isCaseMessage, isTimestamp } from '../shared/messageApi';
+import type { CaseMessage, MessageSubmission } from '../shared/messageApi';
+
 const employeeApi = '/api/v1/employee';
 
 export const employeeRoutes = {
@@ -43,6 +46,15 @@ export type EmployeeCase = {
   submittedAt: string;
 };
 
+export type TrackerSummary = EmployeeCase & { categoryId: string };
+
+export type TrackerDetail = TrackerSummary & {
+  milestones: { submittedAt: string; acknowledgedAt: string | null; closedAt: string | null };
+  messages: CaseMessage[];
+  canCompose: boolean;
+  closureGuidance?: string;
+};
+
 export type AccessFailure = 'sign-in-required' | 'not-eligible' | 'unavailable';
 
 export class EmployeeApiError extends Error {
@@ -64,7 +76,9 @@ export function accessFailure(error: unknown): AccessFailure | undefined {
   return undefined;
 }
 
-async function request(path: string, status: number, signal: AbortSignal, submission?: Submission) {
+async function request(
+  path: string, status: number, signal: AbortSignal, submission?: Submission | MessageSubmission,
+) {
   const response = await fetch(`${employeeApi}${path}`, {
     signal,
     cache: 'no-store',
@@ -103,8 +117,8 @@ function readCase(value: EmployeeCase | null): EmployeeCase {
   return value;
 }
 
-export function isCaseId(value: string) {
-  return /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(value);
+export function isCaseId(value: unknown): value is string {
+  return typeof value === 'string' && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(value);
 }
 
 export async function submitCase(submission: Submission, signal: AbortSignal) {
@@ -115,6 +129,45 @@ export async function loadCase(caseId: string, signal: AbortSignal) {
   const item = readCase(await request(`/cases/${encodeURIComponent(caseId)}`, 200, signal));
   if (item.caseId.toLowerCase() !== caseId.toLowerCase()) throw new EmployeeApiError(404);
   return item;
+}
+
+function readSummary(value: TrackerSummary | null): TrackerSummary {
+  readCase(value);
+  if (!value || typeof value.categoryId !== 'string') throw new EmployeeApiError(503);
+  return value;
+}
+
+export async function listGrievances(signal: AbortSignal): Promise<TrackerSummary[]> {
+  const items = await request('/cases', 200, signal);
+  if (!Array.isArray(items)) throw new EmployeeApiError(503);
+  return items.map(readSummary);
+}
+
+export async function loadTrackerCase(caseId: string, signal: AbortSignal): Promise<TrackerDetail> {
+  if (!isCaseId(caseId)) throw new EmployeeApiError(404);
+  const detail: TrackerDetail = await request(`/cases/${caseId}`, 200, signal);
+  const { milestones, messages, canCompose, closureGuidance } = detail ?? {};
+  if (readSummary(detail).caseId.toLowerCase() !== caseId.toLowerCase()) {
+    throw new EmployeeApiError(404);
+  }
+  if (!isTimestamp(milestones?.submittedAt)
+    || (milestones.acknowledgedAt !== null && !isTimestamp(milestones.acknowledgedAt))
+    || (milestones.closedAt !== null && !isTimestamp(milestones.closedAt))
+    || !Array.isArray(messages) || !messages.every(isCaseMessage)
+    || typeof canCompose !== 'boolean'
+    || (closureGuidance !== undefined && typeof closureGuidance !== 'string')) {
+    throw new EmployeeApiError(503);
+  }
+  return detail;
+}
+
+export async function sendEmployeeMessage(
+  caseId: string, submission: MessageSubmission, signal: AbortSignal,
+): Promise<CaseMessage> {
+  if (!isCaseId(caseId)) throw new EmployeeApiError(404);
+  const receipt = await request(`/cases/${caseId}/messages`, 200, signal, submission);
+  if (!isCaseMessage(receipt) || receipt.senderSide !== 'reporter') throw new EmployeeApiError(503);
+  return receipt;
 }
 
 export function companyEndpoint(operation: 'signin' | 'signout') {

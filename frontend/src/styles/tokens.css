@@ -196,6 +196,47 @@ body {
   margin: 0.5rem 0 0;
 }
 
+.workspace-hero.tracker-hero {
+  display: grid;
+  gap: 0.75rem;
+  background-image: repeating-radial-gradient(
+    ellipse at 100% 0%, transparent 0 12px, #f1d3e51a 13px 14px, transparent 15px 22px
+  );
+}
+
+.tracker-hero .tracker-eyebrow {
+  font-size: 0.8rem;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.tracker-grid {
+  align-items: start;
+}
+
+.tracker-reference {
+  overflow-wrap: anywhere;
+  font-size: 0.85rem;
+}
+
+.follow-up-history {
+  display: grid;
+  gap: 0.75rem;
+  margin: 0;
+  padding-inline-start: 1.5rem;
+}
+
+.follow-up-history li {
+  padding-block: 0.5rem;
+  border-block-end: 1px solid var(--border);
+}
+
+.follow-up-text {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 .workspace-footer {
   padding-block: 1rem;
   border-block-start: 1px solid var(--border);

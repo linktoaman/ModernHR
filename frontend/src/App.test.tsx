@@ -1,17 +1,19 @@
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import App from './App';
-import { loadPolicy } from './employee/employeeApi';
+import { listGrievances, loadPolicy } from './employee/employeeApi';
 import { FormField, ScrollableTable } from './shared/ui';
 import WorkspaceShell from './shared/WorkspaceShell';
 
 jest.mock('./employee/employeeApi', () => ({
   ...jest.requireActual('./employee/employeeApi'),
   loadPolicy: jest.fn(),
+  listGrievances: jest.fn(),
 }));
 
 beforeEach(() => {
   window.history.replaceState(null, '', '/');
+  jest.mocked(listGrievances).mockResolvedValue([]);
   jest.mocked(loadPolicy).mockResolvedValue({
     policyVersion: 'test',
     modes: [],
