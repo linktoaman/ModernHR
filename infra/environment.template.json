@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "reviewedRevision": null,
+  "environment": null,
+  "provider": null,
+  "processingRegion": null,
+  "backupRegion": null,
+  "recoveryRegion": null,
+  "pilotEnabled": false,
+  "services": {
+    "identity": {
+      "project": "backend/Identity/Identity.csproj",
+      "privateIngress": true,
+      "database": "hrconnect_identity",
+      "databaseRole": "hrconnect_identity_runtime",
+      "databaseCredentialRef": null
+    },
+    "grievance": {
+      "project": "backend/Grievance/Grievance.csproj",
+      "database": "hrconnect_grievance",
+      "databaseRole": "hrconnect_grievance_runtime",
+      "databaseCredentialRef": null
+    }
+  },
+  "evidence": {
+    "privateNetworkOnly": true,
+    "blockPublicAccess": true,
+    "allowSharedUrlAccess": false,
+    "grievanceWorkloadRef": null,
+    "storeRef": null
+  },
+  "restrictedAudit": {
+    "privateNetworkOnly": true,
+    "identityStoreRef": null,
+    "grievanceStoreRef": null,
+    "runtimeAccess": "append_only"
+  },
+  "encryption": {
+    "requireTls": true,
+    "requireAtRestIncludingBackups": true,
+    "keyPolicyRef": null
+  },
+  "recoveryPlanRef": null
+}
