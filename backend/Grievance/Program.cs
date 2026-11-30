@@ -1,27 +1,38 @@
+using HRConnect.Grievance.Employee;
 using HRConnect.Grievance.Security;
 
-var builder = WebApplication.CreateBuilder(args);
-builder.Logging.ClearProviders();
-builder.Services.AddWorkspaceSecurity(builder.Configuration);
+GrievanceHost.Build(args).Run();
 
-var app = builder.Build();
-app.UseExceptionHandler(errors => errors.Run(context => ApiErrors.Unexpected().ExecuteAsync(context)));
-app.Use(async (context, next) =>
+public static class GrievanceHost
 {
-    context.Response.Headers.CacheControl = "no-store";
-    await next(context);
-});
-app.UseAuthentication();
-app.UseAuthorization();
+    public static WebApplication Build(string[] args, Action<WebApplicationBuilder>? registerApprovedAdapters = null)
+    {
+        var builder = WebApplication.CreateBuilder(args);
+        builder.Logging.ClearProviders();
+        builder.Services.AddWorkspaceSecurity(builder.Configuration);
+        builder.Services.AddEmployeeIntake(builder.Configuration);
+        registerApprovedAdapters?.Invoke(builder);
 
-app.MapGet("/health/live", () => TypedResults.NoContent()).AllowAnonymous();
+        var app = builder.Build();
+        app.UseExceptionHandler(errors => errors.Run(context => ApiErrors.Unexpected().ExecuteAsync(context)));
+        app.Use(async (context, next) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            await next(context);
+        });
+        app.UseAuthentication();
+        app.UseAuthorization();
 
-var api = app.MapGroup("/api/v1");
-api.MapGroup("/employee").RequireAuthorization(WorkspacePolicies.Employee)
-    .MapGet("/", () => TypedResults.NoContent());
-api.MapGroup("/staff").RequireAuthorization(WorkspacePolicies.Staff)
-    .MapGet("/", () => TypedResults.NoContent());
-api.MapGroup("/oversight").RequireAuthorization(WorkspacePolicies.Oversight)
-    .MapGet("/", () => TypedResults.NoContent());
+        app.MapGet("/health/live", () => TypedResults.NoContent()).AllowAnonymous();
 
-app.Run();
+        var api = app.MapGroup("/api/v1");
+        var employee = api.MapGroup("/employee").RequireAuthorization(WorkspacePolicies.Employee);
+        employee.MapGet("/", () => TypedResults.NoContent());
+        employee.MapEmployeeIntake();
+        api.MapGroup("/staff").RequireAuthorization(WorkspacePolicies.Staff)
+            .MapGet("/", () => TypedResults.NoContent());
+        api.MapGroup("/oversight").RequireAuthorization(WorkspacePolicies.Oversight)
+            .MapGet("/", () => TypedResults.NoContent());
+        return app;
+    }
+}
