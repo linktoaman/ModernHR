@@ -1,4 +1,6 @@
 import { isCaseId } from '../employee/employeeApi';
+import { isCaseMessage } from '../shared/messageApi';
+import type { CaseMessage, MessageSubmission } from '../shared/messageApi';
 
 const base = '/api/v1/staff';
 
@@ -56,7 +58,7 @@ type Action =
   | { action: 'setTaskCompletion'; taskId: string; completed: boolean }
   | { action: 'close'; internalResolution: string };
 
-type Capability = Action['action'] | 'uploadEvidence' | 'readResolution';
+type Capability = Action['action'] | 'uploadEvidence' | 'readResolution' | 'sendMessage';
 export type StaffAction = Action;
 export type StaffActionRequest = Action & { expectedRevision: number; retryToken: string };
 
@@ -76,6 +78,7 @@ export type StaffCase = QueueItem & {
   investigation?: { notes: Note[]; tasks: Task[] };
   evidence?: Evidence[];
   capabilities?: Capability[];
+  messages?: CaseMessage[];
   triageConfirmed?: boolean;
   options?: {
     queues?: Option[];
@@ -152,10 +155,26 @@ export async function loadCase(caseId: string, signal: AbortSignal): Promise<Sta
   const response = await request(casePath(caseId), signal);
   const detail: StaffCase = await readJson(response);
   if (detail?.caseId?.toLowerCase() !== caseId.toLowerCase() || typeof detail.closed !== 'boolean'
-    || !Number.isSafeInteger(detail.revision) || !detail.answers || !Array.isArray(detail.flags)) {
+    || !Number.isSafeInteger(detail.revision) || !detail.answers || !Array.isArray(detail.flags)
+    || (detail.messages !== undefined && (!Array.isArray(detail.messages)
+      || !detail.messages.every(isCaseMessage)))) {
     throw new StaffApiError(503);
   }
   return detail;
+}
+
+export async function sendStaffMessage(
+  caseId: string, expectedRevision: number, submission: MessageSubmission, signal: AbortSignal,
+): Promise<CaseMessage> {
+  const response = await request(`${casePath(caseId)}/actions`, signal, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'sendMessage', expectedRevision, ...submission }),
+  });
+  if (response.status !== 200) throw new StaffApiError(503);
+  const receipt = await readJson(response);
+  if (!isCaseMessage(receipt) || receipt.senderSide !== 'staff') throw new StaffApiError(503);
+  return receipt;
 }
 
 export async function submitAction(caseId: string, action: StaffActionRequest, signal: AbortSignal): Promise<ActionReceipt | null> {
