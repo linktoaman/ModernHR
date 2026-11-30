@@ -51,7 +51,8 @@ internal sealed record StaffDetail(Guid CaseId, string Queue, Guid? Owner, strin
     Dictionary<string, string> Answers, string? NamedReporter, StaffTiming? Timing, string? InternalResolution,
     bool TriageConfirmed, string[] Capabilities, StaffOptions Options,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] InvestigationDetail? Investigation = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<EvidenceMetadata>? Evidence = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<EvidenceMetadata>? Evidence = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<CaseMessage>? Messages = null);
 
 internal sealed record StaffAssignment(Guid CaseId, string Queue, Guid? Owner, string? Priority, long Revision,
     bool Closed, StaffTiming? Timing);

@@ -38,12 +38,27 @@ internal static class StaffActionsApi
         _ => null
     };
 
+    public static MessageCommand? ParseMessage(StaffActionRequest request) => request switch
+    {
+        { Action: "sendMessage", ExpectedRevision: >= 0, Queue: null, Priority: null, Owner: null,
+            Complexity: null, InternalResolution: null, TaskId: null, Completed: null } =>
+            CaseMessages.Parse(request.Text, request.RetryToken),
+        _ => null
+    };
+
     public static void MapStaffActions(this RouteGroupBuilder staff) =>
         staff.MapPost("/cases/{caseId:guid}/actions", (HttpContext context, Guid caseId, StaffActionRequest request) =>
             StaffQueueApi.WithRuntimeAsync(context, async store =>
             {
-                var result = await store.ApplyStaffActionAsync(StaffAccess.ActorReference(context.User), caseId,
-                    request, context.RequestAborted);
+                var actor = StaffAccess.ActorReference(context.User);
+                if (request.Action == "sendMessage")
+                {
+                    var message = ParseMessage(request);
+                    return await store.SendStaffMessageAsync(caseId, message, actor,
+                        message is null ? null : request.ExpectedRevision, context.RequestAborted);
+                }
+
+                var result = await store.ApplyStaffActionAsync(actor, caseId, request, context.RequestAborted);
                 return result.Status switch
                 {
                     StaffActionStatus.Applied when result.Transferred => Results.Ok(new { transferred = true }),

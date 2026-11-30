@@ -12,6 +12,7 @@ using HRConnect.Grievance.Security;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Npgsql;
@@ -62,7 +63,7 @@ internal static class StaffLifecycleTests
     /// <summary>
     /// c49df8d6163b4fd1b8aee92f4f9656bc TASK-005 AC-009: checks the real HTTP/store lifecycle and concurrent operations.
     /// Set HRCONNECT_STAFF_TEST_DATABASE (runtime) and HRCONNECT_STAFF_TEST_ADMIN (fixture owner)
-    /// to distinct roles on the same empty disposable Grievance database with migrations 001–005 applied.
+    /// to distinct roles on the same empty disposable Grievance database with migrations 001–006 applied.
     /// The suite leaves synthetic records for inspection; discard the fixture database after the run.
     /// </summary>
     public static async Task RunAsync()
@@ -114,6 +115,7 @@ internal static class StaffLifecycleTests
             && !anonymousDetail.GetRawText().Contains(fixture.Adapters.ReporterReference(anonymous).ToString(), StringComparison.OrdinalIgnoreCase)
             && !anonymousDetail.GetRawText().Contains(fixture.Adapters.Reference("reporter").ToString()),
             "Identity-permitted staff must not receive an anonymous identity or join key.");
+        await fixture.AssertAnonymousThreadAsync(anonymous);
 
         var detail = await fixture.DetailAsync("hr", ordinary);
         Require(detail.GetProperty("owner").ValueKind == JsonValueKind.Null && detail.GetProperty("queue").GetString() == Ordinary.Queue,
@@ -323,6 +325,10 @@ internal static class StaffLifecycleTests
             var denied = await SendAsync(actor, CasePath(id) + "/actions", JsonContent.Create(action));
             Require(denied.Status == expected && denied == await SendAsync(actor, CasePath(unknown) + "/actions", JsonContent.Create(action)),
                 "Case action denials must not expose case existence.");
+            var send = action with { Action = "sendMessage" };
+            var sendDenied = await SendAsync(actor, CasePath(id) + "/actions", JsonContent.Create(send));
+            Require(sendDenied.Status == expected && sendDenied == await SendAsync(actor,
+                CasePath(unknown) + "/actions", JsonContent.Create(send)), "Message denials must not expose case existence.");
             await using var scope = host!.Services.CreateAsyncScope();
             var store = scope.ServiceProvider.GetRequiredService<PostgresCaseStore>();
             var reference = actor is "hr" or "conflicted" ? (Guid?)Adapters.Reference(actor) : null;
@@ -337,30 +343,62 @@ internal static class StaffLifecycleTests
             }
         }
 
+        /// <summary>ab71633e3b9745a5a5742419a59990ca / TASK-001 / AC-001: checks anonymous thread projections and case/message permissions over HTTP.</summary>
+        public async Task AssertAnonymousThreadAsync(Guid id)
+        {
+            var path = $"employee/cases/{id}/messages";
+            var message = new EmployeeMessageRequest("<b>Synthetic plain text</b>", Guid.NewGuid());
+            var denied = await SendAsync("employee", path, JsonContent.Create(message));
+            Require(denied.Status == HttpStatusCode.NotFound && denied == await SendAsync("employee",
+                $"employee/cases/{Guid.NewGuid()}/messages", JsonContent.Create(message)), "Non-owner send must match unknown.");
+            var receipt = Json(await SendAsync("reporter", path, JsonContent.Create(message)), HttpStatusCode.OK, "owner send");
+            var staff = (await DetailAsync("independent", id)).GetProperty("messages")[0];
+            Require(receipt.GetProperty("senderLabel").GetString() == "You"
+                && staff.GetProperty("senderLabel").GetString() == "Reporter (anonymous)"
+                && staff.GetProperty("text").GetString() == message.Text
+                && staff.GetProperty("messageId").GetGuid() == receipt.GetProperty("messageId").GetGuid()
+                && staff.EnumerateObject().Count() == 5
+                && !(await DetailAsync("limited", id)).TryGetProperty("messages", out _)
+                && (await SendAsync("hr", CasePath(id))).Status == HttpStatusCode.NotFound,
+                "Only staff with current access and message permission can see the anonymous projection.");
+        }
+
+        /// <summary>ab71633e3b9745a5a5742419a59990ca / TASK-001 / AC-002: exercises committed sends, rollback, replay and the close-race loser against PostgreSQL.</summary>
         public async Task ClosureRaceAsync(Guid id)
         {
             await using var scope = host!.Services.CreateAsyncScope();
             var store = scope.ServiceProvider.GetRequiredService<PostgresCaseStore>();
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             var open = await DetailAsync("independent", id);
-            var allowed = await store.GuardEmployeeMessageWriteAsync<string>(id, _ => Task.FromResult(true),
-                (_, _) => Task.FromResult<string?>("synthetic staged receipt"), timeout.Token);
-            Require(allowed == (StaffActionStatus.Applied, "synthetic staged receipt"),
-                "An open-case owner must be able to pass the production message fence.");
+            var path = $"employee/cases/{id}/messages";
+            var reporter = new EmployeeMessageRequest("Synthetic reporter message", Guid.NewGuid());
+            Require((await SendAsync("reporter", path, JsonContent.Create(reporter with { Text = "  " }))).Status
+                == HttpStatusCode.BadRequest, "Blank text must not consume a retry token or create a message.");
+            var checks = 0;
+            Require(await store.SendEmployeeMessageAsync(id, new("Synthetic rolled-back message", Guid.NewGuid()),
+                _ => Task.FromResult(++checks < 3), timeout.Token) is NotFound<ApiError>,
+                "Loss of ownership between staging and commit must roll back the message.");
+            var sent = await SendAsync("reporter", path, JsonContent.Create(reporter));
+            var first = Json(sent, HttpStatusCode.OK, "owner send").GetProperty("messageId").GetGuid();
+            Require(sent == await SendAsync("reporter", path, JsonContent.Create(reporter))
+                && (await SendAsync("reporter", path, JsonContent.Create(reporter with { Text = "Changed retry" }))).Status
+                    == HttpStatusCode.Conflict, "An exact retry must return the original message and changed text must not commit.");
+            var staffAction = new StaffActionRequest("sendMessage", Revision(open) + 1, Guid.NewGuid(), Text: "Synthetic staff reply");
+            var staffPath = CasePath(id) + "/actions";
+            var staffSent = await SendAsync("independent", staffPath, JsonContent.Create(staffAction));
+            var second = Json(staffSent, HttpStatusCode.OK, "staff send").GetProperty("messageId").GetGuid();
             var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var before = await DetailAsync("independent", id);
-            Require(Revision(before) == Revision(open) + 1, "An allowed send must advance the case revision.");
-            var current = Adapters.Reference("independent");
-            var readable = await store.GuardStaffReadAsync<string>(current, id, StaffPermission.ReadMessages, "message_read",
-                (_, _, _, _) => Task.FromResult<string?>("synthetic message projection"), timeout.Token);
-            Require(readable == "synthetic message projection", "The receiving team must be able to read messages.");
-            var send = store.GuardEmployeeMessageWriteAsync<string>(id, async token =>
+            Require(Revision(before) == Revision(open) + 2
+                && before.GetProperty("messages")[0].GetProperty("senderLabel").GetString() == NamedLabel,
+                "Only the two committed sends may advance the revision; authorized staff may see the named label.");
+            var send = store.SendEmployeeMessageAsync(id, new("Synthetic close-race loser", Guid.NewGuid()), async token =>
             {
                 entered.TrySetResult();
                 await release.Task.WaitAsync(token);
                 return true;
-            }, (_, _) => throw new InvalidOperationException("Message staging ran after closure."), timeout.Token);
+            }, timeout.Token);
             try
             {
                 await entered.Task.WaitAsync(timeout.Token);
@@ -369,17 +407,27 @@ internal static class StaffLifecycleTests
             finally
             {
                 release.TrySetResult();
-                Require(await send == (StaffActionStatus.Stale, null), "An in-flight employee send must lose to committed closure.");
+                Require(await send is Conflict<ApiError> { Value.Code: "case_closed" },
+                    "An in-flight employee send must lose to committed closure.");
             }
             var after = await DetailAsync("independent", id);
-            var staffSend = await store.GuardStaffWriteAsync<string>(Adapters.Reference("independent"), id, StaffPermission.WriteMessages,
-                "message_write", Revision(after), (_, _) => throw new InvalidOperationException("Closed staff message staged."), default);
+            var staffSend = Json(await SendAsync("independent", staffPath, JsonContent.Create(staffAction with
+            {
+                ExpectedRevision = Revision(after), RetryToken = Guid.NewGuid()
+            })), HttpStatusCode.Conflict, "closed send");
             var receipt = await GetAsync("reporter", $"employee/cases/{id}");
+            var messages = receipt.GetProperty("messages");
             var closed = await GetAsync("independent", $"staff/queues?status=closed&search={id}");
-            Require(staffSend == (StaffActionStatus.Stale, null) && after.GetProperty("closed").GetBoolean()
+            Require(staffSend.GetProperty("code").GetString() == "case_closed" && after.GetProperty("closed").GetBoolean()
                 && Revision(after) == Revision(before) + 1 && receipt.GetProperty("status").GetString() == "Fixture closed"
-                && !receipt.GetRawText().Contains("Synthetic private resolution") && closed.GetProperty("total").GetInt64() == 1,
-                "Closure must update employee status and queue atomically without permitting a new message or exposing resolution.");
+                && !receipt.GetRawText().Contains("Synthetic private resolution") && closed.GetProperty("total").GetInt64() == 1
+                && !receipt.GetProperty("canCompose").GetBoolean() && receipt.GetProperty("closureGuidance").GetString() == "Synthetic closure guidance"
+                && messages.GetArrayLength() == 2 && messages[0].GetProperty("messageId").GetGuid() == first
+                && messages[1].GetProperty("messageId").GetGuid() == second
+                && messages[1].GetProperty("senderLabel").GetString() == "Case staff"
+                && staffSent == await SendAsync("independent", staffPath, JsonContent.Create(staffAction))
+                && sent == await SendAsync("reporter", path, JsonContent.Create(reporter)),
+                "Closed history must contain exactly the committed messages in order and allow only authorized replays.");
         }
 
         public async Task AuditAndRetentionAsync(Guid id, Guid evidence, Guid anonymous)
