@@ -17,7 +17,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Npgsql;
 
-internal static class StaffLifecycleTests
+internal static partial class StaffLifecycleTests
 {
     private const string Version = "synthetic-lifecycle";
     private const string Category = "fixture-category";
@@ -68,6 +68,7 @@ internal static class StaffLifecycleTests
     /// </summary>
     public static async Task RunAsync()
     {
+        TrackerMessageProjections();
         var runtime = Environment.GetEnvironmentVariable("HRCONNECT_STAFF_TEST_DATABASE");
         var admin = Environment.GetEnvironmentVariable("HRCONNECT_STAFF_TEST_ADMIN");
         if (string.IsNullOrWhiteSpace(runtime) && string.IsNullOrWhiteSpace(admin))
@@ -174,6 +175,7 @@ internal static class StaffLifecycleTests
         await fixture.AssertDownloadAsync("independent", ordinary, evidence);
         await fixture.ClosureRaceAsync(ordinary);
         await fixture.AuditAndRetentionAsync(ordinary, evidence, anonymous);
+        await fixture.TrackerMessagingAsync();
     }
 
     private static long Revision(JsonElement result) => result.GetProperty("revision").GetInt64();
@@ -208,7 +210,7 @@ internal static class StaffLifecycleTests
         if (!condition) throw new InvalidOperationException(message);
     }
 
-    private sealed class Fixture(string runtime, string admin) : IAsyncDisposable
+    private sealed partial class Fixture(string runtime, string admin) : IAsyncDisposable
     {
         private readonly HttpClient client = new() { Timeout = TimeSpan.FromSeconds(15) };
         private readonly NpgsqlDataSource administration = NpgsqlDataSource.Create(admin);
