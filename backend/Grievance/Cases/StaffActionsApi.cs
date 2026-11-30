@@ -46,6 +46,7 @@ internal static class StaffActionsApi
                     request, context.RequestAborted);
                 return result.Status switch
                 {
+                    StaffActionStatus.Applied when result.Transferred => Results.Ok(new { transferred = true }),
                     StaffActionStatus.Applied when result.Assignment is not null => Results.Ok(result.Assignment),
                     StaffActionStatus.Applied => Results.NoContent(),
                     StaffActionStatus.Invalid => Results.BadRequest(new ApiError("invalid_action")),

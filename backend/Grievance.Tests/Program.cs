@@ -9,6 +9,7 @@ await IntakeTests.ValidationLeavesNoCaseAsync();
 await IntakeTests.InterruptedConflictSubmissionResumesAsync();
 StaffAccessTests.UnassignedFallbackAndAssignmentRequireCurrentScope();
 StaffAccessTests.ConflictTransferRevokesFormerScope();
+await StaffAccessTests.CaseDetailUsesScopedControlsAsync();
 WorkflowTests.DeadlinesFollowVersionedRules();
 WorkflowTests.ClosureProducesAnAtomicChangeAndBlocksSend();
 await EvidenceTests.FailedUploadsPreserveExistingRecordsAsync();

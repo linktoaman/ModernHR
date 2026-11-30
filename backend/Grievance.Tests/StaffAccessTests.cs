@@ -1,3 +1,4 @@
+using System.Text.Json;
 using HRConnect.Grievance.Cases;
 using HRConnect.Grievance.Employee;
 using HRConnect.Grievance.Security;
@@ -83,6 +84,33 @@ internal static class StaffAccessTests
         Assert(Triage.Plan(access, independent, transferred,
             new("changeTriage", transferred.Revision, Guid.NewGuid(), TriageQueue.Queue, Priority), null, null) is null,
             "A known conflict cannot be routed back to the ordinary team.");
+    }
+
+    /// <summary>c49df8d6163b4fd1b8aee92f4f9656bc / TASK-004 / AC-007: The case detail wire projection exposes only approved routing and read-only closed capabilities.</summary>
+    public static async Task CaseDetailUsesScopedControlsAsync()
+    {
+        var access = Access();
+        var actor = Actor(StaffPermission.Read | StaffPermission.Triage | StaffPermission.ReadResolution,
+            TriageQueue.Grant, IndependentQueue.Grant);
+        var scope = InitialScope();
+        var open = await access.CaseControlsAsync(actor, scope, null, null, null, CancellationToken.None);
+        var detail = new StaffDetail(Guid.NewGuid(), scope.Queue.Queue, null, Priority, 2, false, false,
+            "category-test", "named", DateTimeOffset.UnixEpoch, null, [], [], null, null, null, true,
+            open.Capabilities, open.Options);
+        var jsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var payload = JsonSerializer.SerializeToElement(detail, jsonOptions);
+        var options = payload.GetProperty("options");
+        Assert(payload.GetProperty("triageConfirmed").GetBoolean()
+            && payload.GetProperty("capabilities").EnumerateArray().Select(item => item.GetString())
+                .SequenceEqual(["readResolution", "confirmTriage", "changeTriage"])
+            && options.GetProperty("queues")[0].GetProperty("id").GetString() == TriageQueue.Queue
+            && options.GetProperty("queues").GetArrayLength() == 1
+            && options.GetProperty("priorities")[0].GetProperty("id").GetString() == Priority,
+            "Only approved options within current case access may reach the browser.");
+        var closed = await access.CaseControlsAsync(actor, scope with { Closed = true }, null, null, null,
+            CancellationToken.None);
+        Assert(closed.Capabilities.SequenceEqual(["readResolution"]) && closed.Options.Queues.Length == 0,
+            "A closed case must not expose write controls or options.");
     }
 
     private static StaffAccess Access()

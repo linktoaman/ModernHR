@@ -2,7 +2,8 @@ namespace HRConnect.Grievance.Cases;
 
 internal enum StaffActionStatus { Unavailable, Invalid, Stale, RetryConflict, Applied }
 
-internal sealed record StaffActionResult(StaffActionStatus Status, StaffAssignment? Assignment = null);
+internal sealed record StaffActionResult(StaffActionStatus Status, StaffAssignment? Assignment = null,
+    bool Transferred = false);
 
 internal static class Triage
 {

@@ -148,7 +148,7 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
         return results;
     }
 
-    public async Task<StaffQueuePage?> StaffQueueAsync(Guid? reference, bool closed, string? search, int offset,
+    public async Task<StaffQueuePage?> StaffQueueAsync(Guid? reference, bool closed, string? search, StaffQueueCursor? after,
         int limit, CancellationToken token)
     {
         var access = StaffAccessPolicy;
@@ -164,7 +164,10 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
             WITH authorized AS MATERIALIZED (
                 SELECT case_id, current_queue, owner_reference, category_id, staff_priority, submitted_at, staff_revision,
                     workflow_policy_version, measurement_eligible, acknowledgment_due_at, acknowledged_at, complexity,
-                    resolution_due_at, resolved_at, closed_at
+                    resolution_due_at, resolved_at, closed_at,
+                    CASE WHEN lower(staff_priority COLLATE "C") = 'urgent' THEN 0
+                         WHEN staff_priority IS NULL THEN 2 ELSE 1 END AS priority_rank,
+                    COALESCE(lower(staff_priority COLLATE "C"), '') AS sort_priority
                 FROM case_data.case_record
                 WHERE committed_at IS NOT NULL AND (closed_at IS NOT NULL) = @closed
                     AND (current_queue, current_grant) IN (SELECT * FROM unnest(@queues, @approved_grants))
@@ -177,10 +180,14 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
                 SELECT * FROM authorized WHERE @search IS NULL OR case_id::text = lower(@search)
                     OR strpos(lower(category_id), lower(@search)) > 0
             ), page AS (
-                SELECT * FROM matched ORDER BY submitted_at DESC, case_id OFFSET @offset LIMIT @limit
+                SELECT * FROM matched WHERE NOT @has_cursor
+                    OR (priority_rank, sort_priority COLLATE "C", submitted_at, case_id)
+                       > (@rank, @priority COLLATE "C", @submitted, @after_case)
+                ORDER BY priority_rank, sort_priority COLLATE "C", submitted_at, case_id LIMIT @limit
             )
             SELECT totals.total, page.* FROM (SELECT count(*) AS total FROM matched) AS totals
-                LEFT JOIN page ON TRUE ORDER BY page.submitted_at DESC, page.case_id
+                LEFT JOIN page ON TRUE
+                ORDER BY page.priority_rank, page.sort_priority COLLATE "C", page.submitted_at, page.case_id
             """);
         command.Parameters.AddWithValue("closed", closed);
         command.Parameters.AddWithValue("queues", access.Queues.Select(queue => queue.Queue).ToArray());
@@ -191,8 +198,12 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
         command.Parameters.AddWithValue("independent_grant", access.Independent.Grant);
         command.Parameters.AddWithValue("ordinary_grants", access.OrdinaryIntakeGrants);
         command.Parameters.AddWithValue("search", NpgsqlDbType.Text, (object?)search ?? DBNull.Value);
-        command.Parameters.AddWithValue("offset", offset);
-        command.Parameters.AddWithValue("limit", limit);
+        command.Parameters.AddWithValue("has_cursor", after is not null);
+        command.Parameters.AddWithValue("rank", after?.Rank ?? 0);
+        command.Parameters.AddWithValue("priority", after?.SortPriority ?? "");
+        command.Parameters.AddWithValue("submitted", after?.SubmittedAt.ToUniversalTime() ?? DateTimeOffset.UnixEpoch);
+        command.Parameters.AddWithValue("after_case", after?.CaseId ?? Guid.Empty);
+        command.Parameters.AddWithValue("limit", limit + 1);
         long total = 0;
         var now = deadlines.Now;
         List<StaffQueueItem> items = [];
@@ -211,7 +222,13 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
         }
 
         await AuditAsync(actor.Reference, null, "queue_read", AuditResult.Allowed, token);
-        return new(total, items);
+        string? nextCursor = null;
+        if (items.Count > limit)
+        {
+            items.RemoveAt(limit);
+            nextCursor = StaffQueueCursor.Encode(items[^1]);
+        }
+        return new(total, items, access.QueueKind(actor), nextCursor);
     }
 
     public Task<StaffDetail?> StaffDetailAsync(Guid? reference, Guid caseId, CancellationToken token) =>
@@ -223,7 +240,7 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
                         CASE WHEN named AND @named_permission THEN named_label END,
                         CASE WHEN @resolution_permission THEN internal_resolution END,
                         workflow_policy_version, measurement_eligible, acknowledgment_due_at, acknowledged_at, complexity,
-                        resolution_due_at, resolved_at, closed_at
+                        resolution_due_at, resolved_at, closed_at, triage_confirmed
                     FROM case_data.case_record WHERE case_id = @case_id
                     """, transaction.Connection, transaction);
                 command.Parameters.AddWithValue("case_id", caseId);
@@ -236,12 +253,16 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
                     {
                         return null;
                     }
+                    var timing = ReadTiming(reader, 8);
+                    var suggestedRoute = Text(reader, 3);
+                    var controls = await StaffAccessPolicy.CaseControlsAsync(actor, scope, suggestedRoute, timing,
+                        timing is null ? null : deadlines.FindRules(timing), cancellationToken);
                     detail = new(caseId, scope.Queue.Queue, scope.Owner, scope.Priority, scope.Revision, scope.Closed,
                         scope.Conflict, reader.GetString(0), reader.GetString(1), reader.GetFieldValue<DateTimeOffset>(2),
-                        Text(reader, 3), reader.GetFieldValue<string[]>(4),
+                        suggestedRoute, reader.GetFieldValue<string[]>(4),
                         JsonSerializer.Deserialize<Dictionary<string, string>>(reader.GetString(5))!, Text(reader, 6),
-                        ReadTiming(reader, 8) is { } timing ? DeadlinePolicy.Project(timing, deadlines.Now) : null,
-                        Text(reader, 7));
+                        timing is not null ? DeadlinePolicy.Project(timing, deadlines.Now) : null,
+                        Text(reader, 7), reader.GetBoolean(16), controls.Capabilities, controls.Options);
                 }
                 return detail with
                 {
@@ -280,30 +301,37 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
         var actor = await access.ResolveAsync(reference, token);
         var permission = StaffActionsApi.Permission(request.Action);
         var current = locked?.Scope;
-        if (current is null || actor is null || !access.Allows(actor, current, StaffPermission.Read)
-            || (permission is { } required && !access.Allows(actor, current, required)))
-        {
-            return await FinishAsync(StaffActionStatus.Unavailable);
-        }
+        var allowed = current is not null && actor is not null && access.Allows(actor, current, StaffPermission.Read)
+            && (permission is not { } required || access.Allows(actor, current, required));
         if (permission is null || request.ExpectedRevision is null or < 0 || request.RetryToken is null
             || request.RetryToken == Guid.Empty)
         {
-            return await FinishAsync(StaffActionStatus.Invalid);
+            return await FinishAsync(allowed ? StaffActionStatus.Invalid : StaffActionStatus.Unavailable);
         }
 
         var fingerprint = SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(request));
-        await using (var retry = new NpgsqlCommand("""
-            SELECT fingerprint FROM case_data.staff_action_retry
-            WHERE case_id = @case_id AND actor_reference = @actor AND retry_token = @retry
-            """, connection, transaction))
+        if (actor?.Has(StaffPermission.Read) == true && current is not null
+            && (allowed || request.Action is "confirmTriage" or "changeTriage" or "reportConflict"))
         {
+            await using var retry = new NpgsqlCommand("""
+                SELECT fingerprint, transferred FROM case_data.staff_action_retry
+                WHERE case_id = @case_id AND actor_reference = @actor AND retry_token = @retry
+                """, connection, transaction);
             AddRetryParameters(retry, caseId, actor.Reference, request.RetryToken.Value);
-            if (await retry.ExecuteScalarAsync(token) is byte[] previous)
+            StaffActionResult? replay = null;
+            await using (var reader = await retry.ExecuteReaderAsync(token))
             {
-                return await FinishAsync(previous.AsSpan().SequenceEqual(fingerprint)
-                    ? StaffActionStatus.Applied : StaffActionStatus.RetryConflict);
+                if (await reader.ReadAsync(token))
+                {
+                    var matches = CryptographicOperations.FixedTimeEquals(reader.GetFieldValue<byte[]>(0), fingerprint);
+                    var transferred = reader.GetBoolean(1);
+                    if (matches && (allowed || transferred)) replay = new(StaffActionStatus.Applied, Transferred: transferred);
+                    else if (allowed) replay = new(StaffActionStatus.RetryConflict);
+                }
             }
+            if (replay is not null) return await FinishAsync(replay.Status, transferred: replay.Transferred);
         }
+        if (!allowed || current is null || actor is null) return await FinishAsync(StaffActionStatus.Unavailable);
         if (!WorkflowEvents.CanWrite(current.Closed, current.Revision, request.ExpectedRevision))
         {
             return await FinishAsync(StaffActionStatus.Stale);
@@ -369,7 +397,8 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
                 acknowledged_at = @acknowledged_at, complexity = @complexity, resolution_due_at = @resolution_due_at,
                 resolved_at = @resolved_at, closed_at = @closed_at, internal_resolution = @internal_resolution,
                 employee_status = COALESCE(@employee_status, employee_status),
-                employee_guidance = COALESCE(@employee_guidance, employee_guidance)
+                employee_guidance = COALESCE(@employee_guidance, employee_guidance),
+                triage_confirmed = COALESCE(@triage_confirmed, triage_confirmed)
             WHERE case_id = @case_id AND staff_revision = @revision AND closed_at IS NULL
             """, connection, transaction))
         {
@@ -392,6 +421,12 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
             AddNullable(update, "internal_resolution", NpgsqlDbType.Text, workflow?.InternalResolution);
             AddNullable(update, "employee_status", NpgsqlDbType.Text, workflow?.EmployeeStatus?.Status);
             AddNullable(update, "employee_guidance", NpgsqlDbType.Text, workflow?.EmployeeStatus?.Guidance);
+            AddNullable(update, "triage_confirmed", NpgsqlDbType.Boolean, request.Action switch
+            {
+                "confirmTriage" or "changeTriage" => true,
+                "reportConflict" => false,
+                _ => (bool?)null
+            });
             if (await update.ExecuteNonQueryAsync(token) != 1)
             {
                 await transaction.RollbackAsync(token);
@@ -405,13 +440,15 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
             await AppendWorkflowEventAsync(transaction, caseId, next.Revision, entry, token);
         }
 
+        var transferredCase = current.Queue != next.Queue;
         await using (var retry = new NpgsqlCommand("""
-            INSERT INTO case_data.staff_action_retry (case_id, actor_reference, retry_token, fingerprint)
-                VALUES (@case_id, @actor, @retry, @fingerprint)
+            INSERT INTO case_data.staff_action_retry (case_id, actor_reference, retry_token, fingerprint, transferred)
+                VALUES (@case_id, @actor, @retry, @fingerprint, @transferred)
             """, connection, transaction))
         {
             AddRetryParameters(retry, caseId, actor.Reference, request.RetryToken.Value);
             retry.Parameters.AddWithValue("fingerprint", fingerprint);
+            retry.Parameters.AddWithValue("transferred", transferredCase);
             await retry.ExecuteNonQueryAsync(token);
         }
         if (owner is not null)
@@ -428,13 +465,13 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
                 stillAllowed ? AuditResult.Failed : AuditResult.Denied, token);
             return new(stillAllowed ? StaffActionStatus.Invalid : StaffActionStatus.Unavailable);
         }
-        var assignment = access.Allows(actor!, next, StaffPermission.Read)
+        var assignment = !transferredCase && access.Allows(actor!, next, StaffPermission.Read)
             ? new StaffAssignment(caseId, next.Queue.Queue, next.Owner, next.Priority, next.Revision, next.Closed,
                 timing is not null ? DeadlinePolicy.Project(timing, now) : null) : null;
-        return await FinishAsync(StaffActionStatus.Applied, request.Action, assignment);
+        return await FinishAsync(StaffActionStatus.Applied, request.Action, assignment, transferredCase);
 
         async Task<StaffActionResult> FinishAsync(StaffActionStatus status, string? committedAction = null,
-            StaffAssignment? assignment = null)
+            StaffAssignment? assignment = null, bool transferred = false)
         {
             await AuditAsync(reference, status == StaffActionStatus.Unavailable ? null : caseId,
                 committedAction ?? "case_action", status switch
@@ -444,7 +481,7 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
                     _ => AuditResult.Failed
                 }, token, connection, transaction);
             await transaction.CommitAsync(token);
-            return new(status, assignment);
+            return new(status, assignment, transferred);
         }
     }
 
