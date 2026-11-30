@@ -8,15 +8,16 @@ using Npgsql;
 namespace HRConnect.Grievance.Cases;
 
 internal sealed record StaffQueueItem(Guid CaseId, string Queue, Guid? Owner, string CategoryId, string? Priority,
-    DateTimeOffset SubmittedAt, long Revision);
+    DateTimeOffset SubmittedAt, long Revision, StaffTiming? Timing);
 
 internal sealed record StaffQueuePage(long Total, IReadOnlyList<StaffQueueItem> Items);
 
 internal sealed record StaffDetail(Guid CaseId, string Queue, Guid? Owner, string? Priority, long Revision, bool Closed,
     bool Conflict, string CategoryId, string Mode, DateTimeOffset SubmittedAt, string? SuggestedRoute, string[] Flags,
-    Dictionary<string, string> Answers, string? NamedReporter);
+    Dictionary<string, string> Answers, string? NamedReporter, StaffTiming? Timing, string? InternalResolution);
 
-internal sealed record StaffAssignment(Guid CaseId, string Queue, Guid? Owner, string? Priority, long Revision);
+internal sealed record StaffAssignment(Guid CaseId, string Queue, Guid? Owner, string? Priority, long Revision,
+    bool Closed, StaffTiming? Timing);
 
 public interface IStaffEvidenceUpload
 {
@@ -36,6 +37,8 @@ internal static class StaffQueueApi
         var policy = configuration.GetSection("Staff:Policy").Get<StaffPolicy>() ?? new();
         services.AddScoped(provider => new StaffAccess(provider.GetRequiredService<IOptions<PilotConfiguration>>().Value,
             intake, provider.GetRequiredService<IntakeRules>(), policy, provider.GetService<ICurrentStaffDirectory>()));
+        services.AddScoped(provider => new DeadlinePolicy(provider.GetRequiredService<TimeProvider>(),
+            provider.GetService<IApprovedWorkflowPolicies>()));
         if (!string.IsNullOrEmpty(configuration.GetConnectionString("Grievance")))
         {
             services.AddScoped<PostgresCaseStore>();
@@ -65,21 +68,7 @@ internal static class StaffQueueApi
             async store => await store.StaffDetailAsync(StaffAccess.ActorReference(context.User), caseId,
                 context.RequestAborted) is { } detail ? Results.Ok(detail) : ApiErrors.CaseUnavailable()));
 
-        staff.MapPost("/cases/{caseId:guid}/actions", (HttpContext context, Guid caseId, StaffActionRequest request) =>
-            WithRuntimeAsync(context, async store =>
-            {
-                var result = await store.ApplyStaffActionAsync(StaffAccess.ActorReference(context.User), caseId,
-                    request, context.RequestAborted);
-                return result.Status switch
-                {
-                    StaffActionStatus.Applied when result.Assignment is not null => Results.Ok(result.Assignment),
-                    StaffActionStatus.Applied => Results.NoContent(),
-                    StaffActionStatus.Invalid => Results.BadRequest(new ApiError("invalid_action")),
-                    StaffActionStatus.Stale => Results.Conflict(new ApiError("case_revision_conflict")),
-                    StaffActionStatus.RetryConflict => Results.Conflict(new ApiError("retry_conflict")),
-                    _ => ApiErrors.CaseUnavailable()
-                };
-            }));
+        staff.MapStaffActions();
 
         staff.MapGet("/cases/{caseId:guid}/evidence/{evidenceId:guid}", (HttpContext context, Guid caseId, Guid evidenceId) =>
             WithRuntimeAsync(context, async store =>
@@ -124,7 +113,7 @@ internal static class StaffQueueApi
                 context.RequestServices.GetService<IStaffEvidenceUpload>(), context.RequestAborted)));
     }
 
-    private static async Task<IResult> WithRuntimeAsync(HttpContext context, Func<PostgresCaseStore, Task<IResult>> run)
+    internal static async Task<IResult> WithRuntimeAsync(HttpContext context, Func<PostgresCaseStore, Task<IResult>> run)
     {
         if (!context.RequestServices.GetRequiredService<StaffAccess>().Ready
             || context.RequestServices.GetService<PostgresCaseStore>() is not { } store)
@@ -136,7 +125,8 @@ internal static class StaffQueueApi
         {
             return await run(store);
         }
-        catch (Exception exception) when (exception is NpgsqlException or TimeoutException or HttpRequestException)
+        catch (Exception exception) when (exception is NpgsqlException or TimeoutException or HttpRequestException
+            or WorkflowPolicyUnavailableException)
         {
             return Results.Json(new ApiError("staff_unavailable"), statusCode: 503);
         }

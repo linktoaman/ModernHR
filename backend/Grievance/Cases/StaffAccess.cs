@@ -22,7 +22,11 @@ public enum StaffPermission
     ReadMessages = 256,
     WriteMessages = 512,
     ReadInvestigation = 1024,
-    WriteInvestigation = 2048
+    WriteInvestigation = 2048,
+    Acknowledge = 4096,
+    Classify = 8192,
+    Close = 16384,
+    ReadResolution = 32768
 }
 
 public sealed record StaffMembership(bool ActiveCaseStaff, StaffPermission Permissions, string[] QueueGrants);

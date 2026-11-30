@@ -1,10 +1,4 @@
-using System.Text.Json.Serialization;
-
 namespace HRConnect.Grievance.Cases;
-
-[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-public sealed record StaffActionRequest(string? Action, long? ExpectedRevision, Guid? RetryToken,
-    string? Queue = null, string? Priority = null, Guid? Owner = null);
 
 internal enum StaffActionStatus { Unavailable, Invalid, Stale, RetryConflict, Applied }
 
@@ -23,7 +17,8 @@ internal static class Triage
     public static StaffCaseScope? Plan(StaffAccess access, StaffActor actor, StaffCaseScope current,
         StaffActionRequest request, string? suggestedRoute, StaffActor? owner)
     {
-        if (current.Closed || request.Owner == Guid.Empty || Permission(request.Action) is not { } permission
+        if (current.Closed || request.Owner == Guid.Empty || request.Complexity is not null
+            || request.InternalResolution is not null || Permission(request.Action) is not { } permission
             || !access.Allows(actor, current, permission | StaffPermission.Read))
         {
             return null;
