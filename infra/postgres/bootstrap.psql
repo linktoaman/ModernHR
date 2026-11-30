@@ -1,0 +1,30 @@
+\set ON_ERROR_STOP on
+
+CREATE ROLE hrconnect_identity_owner NOLOGIN;
+CREATE ROLE hrconnect_identity_runtime NOLOGIN;
+CREATE ROLE hrconnect_grievance_owner NOLOGIN;
+CREATE ROLE hrconnect_grievance_runtime NOLOGIN;
+
+CREATE DATABASE hrconnect_identity OWNER hrconnect_identity_owner;
+REVOKE ALL ON DATABASE hrconnect_identity FROM PUBLIC;
+GRANT CONNECT ON DATABASE hrconnect_identity TO hrconnect_identity_runtime;
+
+CREATE DATABASE hrconnect_grievance OWNER hrconnect_grievance_owner;
+REVOKE ALL ON DATABASE hrconnect_grievance FROM PUBLIC;
+GRANT CONNECT ON DATABASE hrconnect_grievance TO hrconnect_grievance_runtime;
+
+\connect hrconnect_identity
+BEGIN;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+CREATE SCHEMA identity_data AUTHORIZATION hrconnect_identity_owner;
+GRANT USAGE ON SCHEMA identity_data TO hrconnect_identity_runtime;
+ALTER DEFAULT PRIVILEGES FOR ROLE hrconnect_identity_owner REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+COMMIT;
+
+\connect hrconnect_grievance
+BEGIN;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+CREATE SCHEMA case_data AUTHORIZATION hrconnect_grievance_owner;
+GRANT USAGE ON SCHEMA case_data TO hrconnect_grievance_runtime;
+ALTER DEFAULT PRIVILEGES FOR ROLE hrconnect_grievance_owner REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+COMMIT;
