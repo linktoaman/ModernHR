@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Grievance/Grievance.csproj" />
+    <Compile Include="../../tests/integration/StaffLifecycleTests.cs" Link="StaffLifecycleTests.cs" />
   </ItemGroup>
 </Project>
