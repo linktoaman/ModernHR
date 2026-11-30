@@ -1,5 +1,9 @@
+using System.Security.Claims;
+using System.Security.Cryptography;
 using System.Text.Json;
 using HRConnect.Grievance.Employee;
+using HRConnect.Grievance.Persistence;
+using HRConnect.Grievance.Security;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -18,7 +22,8 @@ public interface ICaseStore
     Task<IReadOnlyList<EmployeeCase>> ListAsync(Guid[] caseIds, CancellationToken token);
 }
 
-internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource) : ICaseStore
+internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, StaffAccess? staffAccess = null)
+    : ICaseStore, ICaseEvidenceAccess, IRestrictedAudit
 {
     public async Task<StagedCase?> FindRetryAsync(byte[] retryKey, CancellationToken token)
     {
@@ -106,4 +111,365 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource) : ICaseStor
         }
         return results;
     }
+
+    public async Task<StaffQueuePage?> StaffQueueAsync(Guid? reference, bool closed, string? search, int offset,
+        int limit, CancellationToken token)
+    {
+        var access = StaffAccessPolicy;
+        var actor = await access.ResolveAsync(reference, token);
+        var permission = StaffPermission.Read | (search is null ? 0 : StaffPermission.Search);
+        if (actor?.Has(permission) != true)
+        {
+            await AuditAsync(reference, null, "queue_read", AuditResult.Denied, token);
+            return null;
+        }
+
+        await using var command = dataSource.CreateCommand("""
+            WITH authorized AS MATERIALIZED (
+                SELECT case_id, current_queue, owner_reference, category_id, staff_priority, submitted_at, staff_revision
+                FROM case_data.case_record
+                WHERE committed_at IS NOT NULL AND (closed_at IS NOT NULL) = @closed
+                    AND (current_queue, current_grant) IN (SELECT * FROM unnest(@queues, @approved_grants))
+                    AND (current_grant = ANY(@actor_grants) OR @actor = ANY(explicit_staff))
+                    AND (NOT conflict OR (current_queue = @independent_queue AND current_grant = @independent_grant
+                        AND @independent_grant = ANY(@actor_grants) AND NOT (@ordinary_grants && @actor_grants)
+                        AND (former_grant IS NULL OR NOT former_grant = ANY(@actor_grants))
+                        AND NOT @actor = ANY(former_staff)))
+            ), matched AS MATERIALIZED (
+                SELECT * FROM authorized WHERE @search IS NULL OR case_id::text = lower(@search)
+                    OR strpos(lower(category_id), lower(@search)) > 0
+            ), page AS (
+                SELECT * FROM matched ORDER BY submitted_at DESC, case_id OFFSET @offset LIMIT @limit
+            )
+            SELECT totals.total, page.* FROM (SELECT count(*) AS total FROM matched) AS totals
+                LEFT JOIN page ON TRUE ORDER BY page.submitted_at DESC, page.case_id
+            """);
+        command.Parameters.AddWithValue("closed", closed);
+        command.Parameters.AddWithValue("queues", access.Queues.Select(queue => queue.Queue).ToArray());
+        command.Parameters.AddWithValue("approved_grants", access.Queues.Select(queue => queue.Grant).ToArray());
+        command.Parameters.AddWithValue("actor_grants", actor.Membership.QueueGrants);
+        command.Parameters.AddWithValue("actor", actor.Reference);
+        command.Parameters.AddWithValue("independent_queue", access.Independent.Queue);
+        command.Parameters.AddWithValue("independent_grant", access.Independent.Grant);
+        command.Parameters.AddWithValue("ordinary_grants", access.OrdinaryIntakeGrants);
+        command.Parameters.AddWithValue("search", NpgsqlDbType.Text, (object?)search ?? DBNull.Value);
+        command.Parameters.AddWithValue("offset", offset);
+        command.Parameters.AddWithValue("limit", limit);
+        long total = 0;
+        List<StaffQueueItem> items = [];
+        await using (var reader = await command.ExecuteReaderAsync(token))
+        {
+            while (await reader.ReadAsync(token))
+            {
+                total = reader.GetInt64(0);
+                if (!reader.IsDBNull(1))
+                {
+                    items.Add(new(reader.GetGuid(1), reader.GetString(2), Optional<Guid>(reader, 3), reader.GetString(4),
+                        Text(reader, 5), reader.GetFieldValue<DateTimeOffset>(6), reader.GetInt64(7)));
+                }
+            }
+        }
+
+        await AuditAsync(actor.Reference, null, "queue_read", AuditResult.Allowed, token);
+        return new(total, items);
+    }
+
+    public Task<StaffDetail?> StaffDetailAsync(Guid? reference, Guid caseId, CancellationToken token) =>
+        GuardStaffReadAsync(reference, caseId, StaffPermission.Read, "case_read",
+            async (scope, actor, transaction, cancellationToken) =>
+            {
+                await using var command = new NpgsqlCommand("""
+                    SELECT category_id, mode, submitted_at, suggested_route, flags, answers,
+                        CASE WHEN named AND @named_permission THEN named_label END
+                    FROM case_data.case_record WHERE case_id = @case_id
+                    """, transaction.Connection, transaction);
+                command.Parameters.AddWithValue("case_id", caseId);
+                command.Parameters.AddWithValue("named_permission", actor.Has(StaffPermission.ReadNamedReporter));
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                return await reader.ReadAsync(cancellationToken)
+                    ? new StaffDetail(caseId, scope.Queue.Queue, scope.Owner, scope.Priority, scope.Revision, scope.Closed,
+                        scope.Conflict, reader.GetString(0), reader.GetString(1), reader.GetFieldValue<DateTimeOffset>(2),
+                        Text(reader, 3), reader.GetFieldValue<string[]>(4),
+                        JsonSerializer.Deserialize<Dictionary<string, string>>(reader.GetString(5))!, Text(reader, 6))
+                    : null;
+            }, token);
+
+    internal async Task<TProjection?> GuardStaffReadAsync<TProjection>(Guid? reference, Guid caseId,
+        StaffPermission permission, string auditAction,
+        Func<StaffCaseScope, StaffActor, NpgsqlTransaction, CancellationToken, Task<TProjection?>> project,
+        CancellationToken token) where TProjection : class
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        var scope = await LockStaffScopeAsync(connection, transaction, caseId, write: false, token);
+        var actor = await StaffAccessPolicy.ResolveAsync(reference, token);
+        var allowed = scope is not null && actor is not null
+            && StaffAccessPolicy.Allows(actor, scope, StaffPermission.Read | permission);
+        var projection = allowed ? await project(scope!, actor!, transaction, token) : null;
+        await AuditAsync(reference, allowed ? caseId : null, auditAction,
+            allowed ? AuditResult.Allowed : AuditResult.Denied, token, connection, transaction);
+        await transaction.CommitAsync(token);
+        return projection;
+    }
+
+    public async Task<StaffActionResult> ApplyStaffActionAsync(Guid? reference, Guid caseId, StaffActionRequest request,
+        CancellationToken token)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        var locked = await LockStaffCaseAsync(connection, transaction, caseId, write: true, token);
+        var access = StaffAccessPolicy;
+        var actor = await access.ResolveAsync(reference, token);
+        var permission = Triage.Permission(request.Action);
+        var current = locked?.Scope;
+        if (current is null || actor is null || !access.Allows(actor, current, StaffPermission.Read)
+            || (permission is { } required && !access.Allows(actor, current, required)))
+        {
+            return await FinishAsync(StaffActionStatus.Unavailable);
+        }
+        if (permission is null || request.ExpectedRevision is null or < 0 || request.RetryToken is null
+            || request.RetryToken == Guid.Empty)
+        {
+            return await FinishAsync(StaffActionStatus.Invalid);
+        }
+
+        var fingerprint = SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(request));
+        await using (var retry = new NpgsqlCommand("""
+            SELECT fingerprint FROM case_data.staff_action_retry
+            WHERE case_id = @case_id AND actor_reference = @actor AND retry_token = @retry
+            """, connection, transaction))
+        {
+            AddRetryParameters(retry, caseId, actor.Reference, request.RetryToken.Value);
+            if (await retry.ExecuteScalarAsync(token) is byte[] previous)
+            {
+                return await FinishAsync(previous.AsSpan().SequenceEqual(fingerprint)
+                    ? StaffActionStatus.Applied : StaffActionStatus.RetryConflict);
+            }
+        }
+        if (request.ExpectedRevision != current.Revision || current.Closed)
+        {
+            return await FinishAsync(StaffActionStatus.Stale);
+        }
+
+        var owner = request.Owner is { } ownerReference && ownerReference != Guid.Empty
+            && request.Action is "assign" or "reportConflict" ? await access.ResolveAsync(ownerReference, token) : null;
+        if (Triage.Plan(access, actor, current, request, locked!.SuggestedRoute, owner) is not { } next)
+        {
+            return await FinishAsync(StaffActionStatus.Invalid);
+        }
+
+        await using (var update = new NpgsqlCommand("""
+            UPDATE case_data.case_record SET current_queue = @queue, current_grant = @grant, owner_reference = @owner,
+                conflict = @conflict, former_grant = @former_grant, explicit_staff = @explicit_staff,
+                former_staff = @former_staff, staff_priority = @priority, staff_revision = @next_revision
+            WHERE case_id = @case_id AND staff_revision = @revision AND closed_at IS NULL
+            """, connection, transaction))
+        {
+            update.Parameters.AddWithValue("case_id", caseId);
+            update.Parameters.AddWithValue("queue", next.Queue.Queue);
+            update.Parameters.AddWithValue("grant", next.Queue.Grant);
+            update.Parameters.AddWithValue("owner", NpgsqlDbType.Uuid, (object?)next.Owner ?? DBNull.Value);
+            update.Parameters.AddWithValue("conflict", next.Conflict);
+            update.Parameters.AddWithValue("former_grant", NpgsqlDbType.Text, (object?)next.FormerGrant ?? DBNull.Value);
+            update.Parameters.AddWithValue("explicit_staff", next.ExplicitStaff);
+            update.Parameters.AddWithValue("former_staff", next.FormerStaff);
+            update.Parameters.AddWithValue("priority", NpgsqlDbType.Text, (object?)next.Priority ?? DBNull.Value);
+            update.Parameters.AddWithValue("next_revision", next.Revision);
+            update.Parameters.AddWithValue("revision", request.ExpectedRevision.Value);
+            if (await update.ExecuteNonQueryAsync(token) != 1)
+            {
+                return await FinishAsync(StaffActionStatus.Stale);
+            }
+        }
+
+        await using (var retry = new NpgsqlCommand("""
+            INSERT INTO case_data.staff_action_retry (case_id, actor_reference, retry_token, fingerprint)
+                VALUES (@case_id, @actor, @retry, @fingerprint)
+            """, connection, transaction))
+        {
+            AddRetryParameters(retry, caseId, actor.Reference, request.RetryToken.Value);
+            retry.Parameters.AddWithValue("fingerprint", fingerprint);
+            await retry.ExecuteNonQueryAsync(token);
+        }
+        if (owner is not null)
+        {
+            owner = await access.ResolveAsync(owner.Reference, token);
+        }
+        actor = await access.ResolveAsync(reference, token);
+        var stillAllowed = actor is not null && access.Allows(actor, current, permission.Value | StaffPermission.Read);
+        if (!stillAllowed || Triage.Plan(access, actor!, current, request, locked.SuggestedRoute, owner) is null)
+        {
+            await transaction.RollbackAsync(token);
+            await AuditAsync(reference, stillAllowed ? caseId : null, "case_action",
+                stillAllowed ? AuditResult.Failed : AuditResult.Denied, token);
+            return new(stillAllowed ? StaffActionStatus.Invalid : StaffActionStatus.Unavailable);
+        }
+        var assignment = access.Allows(actor!, next, StaffPermission.Read)
+            ? new StaffAssignment(caseId, next.Queue.Queue, next.Owner, next.Priority, next.Revision) : null;
+        return await FinishAsync(StaffActionStatus.Applied, request.Action, assignment);
+
+        async Task<StaffActionResult> FinishAsync(StaffActionStatus status, string? committedAction = null,
+            StaffAssignment? assignment = null)
+        {
+            await AuditAsync(reference, status == StaffActionStatus.Unavailable ? null : caseId,
+                committedAction ?? "case_action", status switch
+                {
+                    StaffActionStatus.Applied => AuditResult.Allowed,
+                    StaffActionStatus.Unavailable => AuditResult.Denied,
+                    _ => AuditResult.Failed
+                }, token, connection, transaction);
+            await transaction.CommitAsync(token);
+            return new(status, assignment);
+        }
+    }
+
+    public async Task<IResult> GuardEvidenceUploadAsync(Guid? reference, Guid caseId, HttpRequest request,
+        IStaffEvidenceUpload? upload, CancellationToken token)
+    {
+        var result = await GuardStaffWriteAsync(reference, caseId, StaffPermission.WriteEvidence, "evidence_upload",
+            expectedRevision: null, async (transaction, cancellationToken) =>
+            {
+                if (upload is null)
+                {
+                    return null;
+                }
+                var staged = await upload.StageAsync(caseId, request, transaction, cancellationToken);
+                return staged is { EvidenceId: var evidenceId, Status: StaffEvidenceStatus.Pending or StaffEvidenceStatus.Available }
+                    && evidenceId != Guid.Empty ? staged : null;
+            }, token);
+
+        return result.Status switch
+        {
+            StaffActionStatus.Applied => Results.Accepted(value: new
+            {
+                result.Receipt!.EvidenceId, Status = result.Receipt.Status.ToString().ToLowerInvariant()
+            }),
+            StaffActionStatus.Unavailable => ApiErrors.CaseUnavailable(),
+            StaffActionStatus.Stale => Results.Conflict(new ApiError("case_revision_conflict")),
+            _ => Results.Json(new ApiError("evidence_unavailable"), statusCode: 503)
+        };
+    }
+
+    internal async Task<(StaffActionStatus Status, TReceipt? Receipt)> GuardStaffWriteAsync<TReceipt>(Guid? reference,
+        Guid caseId, StaffPermission permission, string auditAction, long? expectedRevision,
+        Func<NpgsqlTransaction, CancellationToken, Task<TReceipt?>> stage, CancellationToken token) where TReceipt : class
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        var scope = await LockStaffScopeAsync(connection, transaction, caseId, write: true, token);
+        permission |= StaffPermission.Read;
+        if (!await StillAllowedAsync())
+        {
+            await AuditAsync(reference, null, auditAction, AuditResult.Denied, token, connection, transaction);
+            await transaction.CommitAsync(token);
+            return (StaffActionStatus.Unavailable, null);
+        }
+        if (scope!.Closed || (expectedRevision is not null && scope.Revision != expectedRevision))
+        {
+            await AuditAsync(reference, caseId, auditAction, AuditResult.Failed, token, connection, transaction);
+            await transaction.CommitAsync(token);
+            return (StaffActionStatus.Stale, null);
+        }
+
+        var receipt = await stage(transaction, token);
+        if (!await StillAllowedAsync())
+        {
+            await transaction.RollbackAsync(token);
+            await AuditAsync(reference, null, auditAction, AuditResult.Denied, token);
+            return (StaffActionStatus.Unavailable, null);
+        }
+        if (receipt is null)
+        {
+            await transaction.RollbackAsync(token);
+            await AuditAsync(reference, caseId, auditAction, AuditResult.Failed, token);
+            return (StaffActionStatus.Invalid, null);
+        }
+
+        await using var advance = new NpgsqlCommand("""
+            UPDATE case_data.case_record SET staff_revision = staff_revision + 1
+            WHERE case_id = @case_id AND staff_revision = @revision AND closed_at IS NULL
+            """, connection, transaction);
+        advance.Parameters.AddWithValue("case_id", caseId);
+        advance.Parameters.AddWithValue("revision", scope.Revision);
+        if (await advance.ExecuteNonQueryAsync(token) != 1)
+        {
+            return (StaffActionStatus.Stale, null);
+        }
+
+        await AuditAsync(reference, caseId, auditAction, AuditResult.Allowed, token, connection, transaction);
+        await transaction.CommitAsync(token);
+        return (StaffActionStatus.Applied, receipt);
+
+        async ValueTask<bool> StillAllowedAsync() =>
+            scope is not null && await StaffAccessPolicy.ResolveAsync(reference, token) is { } actor
+            && StaffAccessPolicy.Allows(actor, scope, permission);
+    }
+
+    public async ValueTask<bool> CanReadAsync(ClaimsPrincipal actor, CaseEvidenceReference reference,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var scope = await LockStaffScopeAsync(connection, transaction, reference.CaseId, write: false, cancellationToken);
+        var membership = await StaffAccessPolicy.ResolveAsync(StaffAccess.ActorReference(actor), cancellationToken);
+        return scope is not null && membership is not null
+            && StaffAccessPolicy.Allows(membership, scope, StaffPermission.Read | StaffPermission.ReadEvidence);
+    }
+
+    public async ValueTask AppendAsync(RestrictedAuditEvent entry, CancellationToken cancellationToken) =>
+        await AuditAsync(entry.ActorReference, entry.Result == AuditResult.Allowed ? entry.ResourceReference : null,
+            entry.Action.ToString(), entry.Result, cancellationToken);
+
+    private StaffAccess StaffAccessPolicy => staffAccess ?? throw new InvalidOperationException("Staff access unavailable.");
+
+    private static async Task<StaffCaseScope?> LockStaffScopeAsync(NpgsqlConnection connection,
+        NpgsqlTransaction transaction, Guid caseId, bool write, CancellationToken token) =>
+        (await LockStaffCaseAsync(connection, transaction, caseId, write, token))?.Scope;
+
+    private static async Task<LockedStaffCase?> LockStaffCaseAsync(NpgsqlConnection connection,
+        NpgsqlTransaction transaction, Guid caseId, bool write, CancellationToken token)
+    {
+        const string query = """
+            SELECT current_queue, current_grant, owner_reference, conflict, former_grant, explicit_staff,
+                former_staff, staff_priority, staff_revision, closed_at IS NOT NULL, suggested_route
+            FROM case_data.case_record WHERE case_id = @case_id AND committed_at IS NOT NULL
+            """;
+        await using var command = new NpgsqlCommand(query + (write ? " FOR UPDATE" : " FOR SHARE"), connection, transaction);
+        command.Parameters.AddWithValue("case_id", caseId);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        return await reader.ReadAsync(token) ? new(new(new(reader.GetString(0), reader.GetString(1)),
+            Optional<Guid>(reader, 2), reader.GetBoolean(3), Text(reader, 4), reader.GetFieldValue<Guid[]>(5),
+            reader.GetFieldValue<Guid[]>(6), Text(reader, 7), reader.GetInt64(8), reader.GetBoolean(9)), Text(reader, 10)) : null;
+    }
+
+    private async Task AuditAsync(Guid? actor, Guid? resource, string action, AuditResult result, CancellationToken token,
+        NpgsqlConnection? connection = null, NpgsqlTransaction? transaction = null)
+    {
+        const string query = """
+            INSERT INTO case_audit.staff_event (actor_reference, resource_reference, action, result)
+            VALUES (@actor, @resource, @action, @result)
+            """;
+        await using var command = connection is null ? dataSource.CreateCommand(query)
+            : new NpgsqlCommand(query, connection, transaction);
+        command.Parameters.AddWithValue("actor", NpgsqlDbType.Uuid, (object?)actor ?? DBNull.Value);
+        command.Parameters.AddWithValue("resource", NpgsqlDbType.Uuid, (object?)resource ?? DBNull.Value);
+        command.Parameters.AddWithValue("action", action);
+        command.Parameters.AddWithValue("result", result.ToString());
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    private static void AddRetryParameters(NpgsqlCommand command, Guid caseId, Guid actor, Guid retry)
+    {
+        command.Parameters.AddWithValue("case_id", caseId);
+        command.Parameters.AddWithValue("actor", actor);
+        command.Parameters.AddWithValue("retry", retry);
+    }
+
+    private static string? Text(NpgsqlDataReader reader, int ordinal) =>
+        reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
+
+    private static TValue? Optional<TValue>(NpgsqlDataReader reader, int ordinal) where TValue : struct =>
+        reader.IsDBNull(ordinal) ? null : reader.GetFieldValue<TValue>(ordinal);
+
+    private sealed record LockedStaffCase(StaffCaseScope Scope, string? SuggestedRoute);
 }
