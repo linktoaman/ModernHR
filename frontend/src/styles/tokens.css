@@ -1,0 +1,357 @@
+:root {
+  --font-heading: 'Cormorant Garamond', Georgia, 'Times New Roman', serif;
+  --font-body: Lora, Georgia, 'Times New Roman', serif;
+  --shell-max: 1200px;
+  --gutter: 16px;
+  --radius: 12px;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font: 1rem / 1.55 var(--font-body);
+}
+
+.workspace {
+  color-scheme: light;
+  --canvas: #f8f6f3;
+  --surface: #fffdfa;
+  --ink: #30262d;
+  --muted: #65565f;
+  --accent: #783b60;
+  --hero: #3f2339;
+  --on-hero: #fffdfa;
+  --border: #d8ced4;
+  --control-border: #857380;
+  --tint: #f3e8ef;
+  --error: #9a273d;
+  --focus: #783b60;
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  background: var(--canvas);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.workspace[data-theme='dark'] {
+  color-scheme: dark;
+  --canvas: #211923;
+  --surface: #2c212d;
+  --ink: #fbf1f5;
+  --muted: #dac9d3;
+  --accent: #f0b9da;
+  --hero: #502e49;
+  --border: #594654;
+  --control-border: #a0889b;
+  --tint: #432b3e;
+  --error: #ffadbf;
+  --focus: #ffcee9;
+}
+
+.workspace :is(h1, h2, h3) {
+  margin: 0;
+  font-family: var(--font-heading);
+  line-height: 1.1;
+}
+
+.workspace :focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 3px;
+}
+
+.workspace-width {
+  width: 100%;
+  max-width: var(--shell-max);
+  margin-inline: auto;
+  padding-inline: var(--gutter);
+}
+
+.skip-link {
+  position: fixed;
+  z-index: 1;
+  inset-block-start: 8px;
+  inset-inline-start: var(--gutter);
+  transform: translateY(calc(-100% - 16px));
+  padding: 0.5rem 0.75rem;
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--accent);
+}
+
+.skip-link:focus {
+  transform: none;
+}
+
+.workspace-header {
+  background: var(--surface);
+  border-block-end: 1px solid var(--border);
+}
+
+.workspace-masthead, .workspace-nav-content {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1.5rem;
+}
+
+.workspace-masthead {
+  padding-block: 1rem;
+}
+
+.workspace-brand, .workspace-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.workspace-actions {
+  flex-wrap: wrap;
+}
+
+.workspace-shield {
+  flex: 0 0 auto;
+  width: 44px;
+  height: 44px;
+  padding: 6px;
+  border-radius: var(--radius);
+  background: var(--tint);
+  color: var(--accent);
+}
+
+.workspace-name {
+  font: 700 clamp(1.35rem, 3vw, 1.8rem) / 1.05 var(--font-heading);
+}
+
+.workspace-subtitle {
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.workspace-nav-row {
+  border-block-start: 1px solid var(--border);
+}
+
+.workspace-nav-content {
+  gap: 0.25rem 1rem;
+  padding-block: 0.25rem;
+}
+
+.workspace-nav-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.75rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.workspace-nav-list a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding-inline: 0.5rem;
+  border-block-end: 2px solid transparent;
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.workspace-nav-list a:hover {
+  text-decoration: underline;
+}
+
+.workspace-nav-list a[aria-current='page'] {
+  border-block-end-color: currentColor;
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.workspace-main {
+  flex: 1;
+  padding-block: clamp(1.5rem, 4vw, 3rem);
+}
+
+.workspace-main:focus-visible {
+  outline-offset: -4px;
+}
+
+.workspace-hero {
+  --focus: #ffcee9;
+  margin-block-end: 1.25rem;
+  padding: clamp(1.25rem, 5vw, 3rem);
+  border-radius: var(--radius);
+  background: var(--hero);
+  color: var(--on-hero);
+}
+
+.workspace-hero h1 {
+  font-size: clamp(2rem, 5vw, 3.75rem);
+}
+
+.workspace-hero p {
+  margin: 0.5rem 0 0;
+}
+
+.workspace-footer {
+  padding-block: 1rem;
+  border-block-start: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.border-card, .workspace-banner, .workspace-dialog {
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.workspace-banner {
+  border-inline-start: 4px solid var(--accent);
+}
+
+.live-status:not(:empty) {
+  margin-block-end: 0.75rem;
+  font-weight: 700;
+}
+
+.outlined-button, .form-field :is(input, textarea, select) {
+  min-height: 44px;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+}
+
+.outlined-button {
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.outlined-button:hover, .outlined-button[aria-pressed='true'], .status-chip {
+  background: var(--tint);
+}
+
+.outlined-button:disabled, .outlined-button[aria-disabled='true'] {
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.status-chip {
+  display: inline-block;
+  padding: 0.2rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--accent);
+  font-size: 0.875rem;
+  font-weight: 700;
+}
+
+.workspace-facts {
+  display: grid;
+  gap: 0.75rem;
+  margin: 0;
+}
+
+.workspace-facts dt, .form-field label {
+  font-weight: 700;
+}
+
+.workspace-facts dd {
+  margin: 0;
+}
+
+.form-field {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.form-field :is(input, textarea, select) {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.form-field textarea {
+  resize: vertical;
+}
+
+.form-hint {
+  color: var(--muted);
+}
+
+.form-error {
+  color: var(--error);
+}
+
+.form-field [aria-invalid='true'] {
+  border-color: var(--error);
+}
+
+.form-grid, .report-grid, .content-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+}
+
+.table-scroll {
+  max-width: 100%;
+  overflow: auto;
+}
+
+.table-scroll table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.table-scroll :is(th, td) {
+  padding: 0.5rem 0.75rem;
+  border-block-end: 1px solid var(--border);
+  text-align: start;
+  white-space: nowrap;
+}
+
+.workspace-dialog {
+  width: min(100% - 2 * var(--gutter), 36rem);
+  max-height: calc(100dvh - 2 * var(--gutter));
+  overflow: auto;
+}
+
+.workspace-dialog::backdrop {
+  background: rgb(24 11 22 / 65%);
+}
+
+.dialog-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-block-end: 1rem;
+}
+
+@media (min-width: 640px) {
+  :root {
+    --gutter: 24px;
+  }
+
+  .form-grid, .report-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 900px) {
+  :root {
+    --gutter: 32px;
+  }
+
+  .content-grid {
+    grid-template-columns: minmax(0, 2.5fr) minmax(0, 1fr);
+  }
+}
