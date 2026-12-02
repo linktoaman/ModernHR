@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import Banner, { Card, Dialog, Facts, FormField, LiveStatus, OutlinedButton } from '../shared/ui';
+import FollowUpThread from '../shared/FollowUpThread';
+import Banner, { Card, Dialog, Facts, FormField, LiveStatus, OutlinedButton, StatusChip } from '../shared/ui';
 import Investigation from './Investigation';
 import Resolution from './Resolution';
 import {
   canWrite, downloadEvidence, formatDate, isDenied, loadCase, sections, staffRoutes,
-  StaffApiError, submitAction, uploadEvidence,
+  sendStaffMessage, StaffApiError, submitAction, uploadEvidence,
 } from './staffApi';
 import type { Section, StaffAction, StaffActionRequest, StaffCase } from './staffApi';
 
@@ -235,6 +236,12 @@ export default function CaseWorkspace({ caseId, section, onTransfer }: {
     }
   }
 
+  async function refreshMessages(signal: AbortSignal) {
+    const updated = await loadCase(caseId, signal);
+    if (!signal.aborted) setResult(updated);
+    return !!updated.messages && canWrite(updated, 'sendMessage');
+  }
+
   const detail = typeof result === 'object' ? result : undefined;
   const busy = !!pending;
 
@@ -325,6 +332,7 @@ export default function CaseWorkspace({ caseId, section, onTransfer }: {
       {detail && <>
         <header className="workspace-hero">
           <p>Restricted workspace</p><h1>{detail.categoryId}</h1><p>Case reference: {detail.caseId}</p>
+          {section === 'messages' && detail.closed && <p><StatusChip>Closed</StatusChip></p>}
         </header>
         <nav aria-label="Case sections">
           <ul className="workspace-nav-list">{sections.map(({ id, label }) => (
@@ -345,7 +353,10 @@ export default function CaseWorkspace({ caseId, section, onTransfer }: {
               act={act} confirmTransfer={startTransfer} />}
             {section === 'investigation' && <Investigation detail={detail} busy={busy}
               act={act} upload={upload} download={download} />}
-            {section === 'messages' && <Card><h2>Follow-up messages</h2><p>Follow-up messaging is not available yet.</p></Card>}
+            {section === 'messages' && <FollowUpThread messages={detail.messages}
+              canCompose={canWrite(detail, 'sendMessage')}
+              send={(submission, signal) => sendStaffMessage(caseId, detail.revision, submission, signal)}
+              refresh={refreshMessages} onUnavailable={() => clearCase('denied')} />}
             {section === 'resolution' && <Resolution detail={detail} busy={busy} confirmClose={(resolution) => {
               setConfirmation({
                 title: 'Confirm case closure', body: 'Closing this case makes it read-only.',

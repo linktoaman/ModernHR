@@ -1,11 +1,13 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
+import EmployeeCase, { CaseUnavailable } from './employee/EmployeeCase';
 import Intake from './employee/Intake';
+import MyGrievances from './employee/MyGrievances';
 import Receipt from './employee/Receipt';
 import SignIn from './employee/SignIn';
 import {
   accessFailure, companyEndpoint, employeeRoutes, endCompanySession, isCaseId, loadPolicy,
 } from './employee/employeeApi';
-import type { AccessFailure, EmployeeCase, IntakePolicy } from './employee/employeeApi';
+import type { AccessFailure, EmployeeCase as CommittedCase, IntakePolicy } from './employee/employeeApi';
 import Banner, { LiveStatus } from './shared/ui';
 import WorkspaceShell from './shared/WorkspaceShell';
 import CaseWorkspace from './staff/CaseWorkspace';
@@ -54,7 +56,7 @@ export default function App({ session = null, discoverStaff = false }: {
 }) {
   const location = useSyncExternalStore(subscribeToLocation, getLocation, getInitialLocation);
   const [access, setAccess] = useState<IntakePolicy | AccessFailure>();
-  const [committed, setCommitted] = useState<EmployeeCase>();
+  const [committed, setCommitted] = useState<CommittedCase>();
   const [transferred, setTransferred] = useState(false);
   const [sessionState, setSessionState] = useState<'active' | 'clearing' | 'signed-out'>('active');
   const [verifiedStaffKind, setVerifiedStaffKind] = useState<QueueKind>();
@@ -71,7 +73,8 @@ export default function App({ session = null, discoverStaff = false }: {
   const canUseStaffRoutes = !session || !!injectedStaffKind;
   const receiptMatch = /^#\/employee\/receipt\/([^/]+)$/.exec(location);
   const receiptId = receiptMatch && isCaseId(receiptMatch[1]) ? receiptMatch[1] : undefined;
-  const isCaseRoute = /^#\/employee\/cases\/[^/]+$/.test(location);
+  const caseMatch = /^#\/employee\/cases\/([^/]+)$/.exec(location);
+  const caseId = caseMatch?.[1];
   const canEndSession = !!(session || company.signOut);
   const canUseEmployeeRoutes = !session || session.roles.includes('employee');
   const policy = canUseEmployeeRoutes && typeof access === 'object' ? access : undefined;
@@ -107,10 +110,10 @@ export default function App({ session = null, discoverStaff = false }: {
     if (next !== staffRoutes.queue) setTransferred(false);
   }), []);
 
-  function denyEmployeeAccess(failure: AccessFailure) {
+  const denyEmployeeAccess = useCallback((failure: AccessFailure) => {
     setCommitted(undefined);
     setAccess(failure);
-  }
+  }, []);
 
   async function signOut() {
     setSessionState('clearing');
@@ -150,7 +153,8 @@ export default function App({ session = null, discoverStaff = false }: {
         notice={transferred ? 'Case transferred.' : undefined} />;
     } else if (canUseStaffRoutes && staffCaseMatch && staffSection && isCaseId(staffCaseMatch[1])) {
       const caseId = staffCaseMatch[1];
-      content = <CaseWorkspace key={`${injectedStaffKind}:${caseId}`} caseId={caseId} section={staffSection}
+      content = <CaseWorkspace key={`${injectedStaffKind}:${caseId}:${staffSection === 'messages'}`}
+        caseId={caseId} section={staffSection}
         onTransfer={() => {
           setTransferred(true);
           window.location.hash = staffRoutes.queue;
@@ -181,11 +185,13 @@ export default function App({ session = null, discoverStaff = false }: {
       </>
     );
   } else if (!canUseEmployeeRoutes) {
-    content = <SignIn outcome="not-eligible" />;
+    content = caseId ? <CaseUnavailable /> : <SignIn outcome="not-eligible" />;
   } else if (!access) {
     content = <LiveStatus>Checking employee access…</LiveStatus>;
   } else if (typeof access === 'string') {
-    content = <SignIn outcome={access} signInUrl={company.signOut ? company.signIn : undefined} />;
+    content = caseId ? <CaseUnavailable /> : (
+      <SignIn outcome={access} signInUrl={company.signOut ? company.signIn : undefined} />
+    );
   } else if (location === employeeRoutes.intake) {
     content = <Intake initialPolicy={access} onAccessFailure={denyEmployeeAccess}
       onCommitted={(receipt, latestPolicy) => {
@@ -199,15 +205,10 @@ export default function App({ session = null, discoverStaff = false }: {
       onAccessFailure={denyEmployeeAccess} />;
   } else if (location === employeeRoutes.signIn) {
     content = <h1>Signed in to Workplace Grievances</h1>;
-  } else if (isCaseRoute || location === employeeRoutes.grievances) {
-    const trackerTitle = isCaseRoute ? 'Case details' : 'My grievances';
-    content = (
-      <div className="employee-stack">
-        <h1>{trackerTitle}</h1>
-        <Banner title="Tracker unavailable">This workspace area is not available yet.</Banner>
-        {isCaseRoute && <a href={employeeRoutes.grievances}>Back to my grievances</a>}
-      </div>
-    );
+  } else if (location === employeeRoutes.grievances) {
+    content = <MyGrievances policy={access} onAccessFailure={denyEmployeeAccess} />;
+  } else if (caseId) {
+    content = isCaseId(caseId) ? <EmployeeCase key={caseId} caseId={caseId} policy={access} /> : <CaseUnavailable />;
   } else {
     content = <Banner title="Workspace area unavailable">Return to My grievances or submit a grievance.</Banner>;
   }
@@ -216,7 +217,7 @@ export default function App({ session = null, discoverStaff = false }: {
     <WorkspaceShell
       navigation={pages}
       activeHref={isOverview ? overview.href : (
-        isCaseRoute ? employeeRoutes.grievances : isStaffRoute ? staffRoutes.queue : activePage?.href
+        caseId ? employeeRoutes.grievances : isStaffRoute ? staffRoutes.queue : activePage?.href
       )}
       pageKey={location}
       onSignOut={showSignOut ? signOut : undefined}

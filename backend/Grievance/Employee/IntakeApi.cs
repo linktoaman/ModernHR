@@ -70,18 +70,33 @@ public static class IntakeApi
                 });
             }));
 
-        employee.MapGet("/cases", Task<IResult> (HttpContext context) => WithRuntimeAsync(context, async (_, _, creation) =>
-            await creation.ListAsync(context, context.RequestAborted) is { } cases
+        employee.MapGet("/cases", Task<IResult> (HttpContext context) => WithTrackerAsync(context, async (tracker, _) =>
+            await tracker.ListAsync(context, context.RequestAborted) is { } cases
                 ? Results.Ok(cases) : Error("eligibility_required", 403)));
 
         employee.MapGet("/cases/{caseId:guid}", (HttpContext context, Guid caseId) =>
-            WithRuntimeAsync(context, async (_, _, creation) =>
-                await creation.ReadAsync(context, caseId, context.RequestAborted) is { } item
+            WithTrackerAsync(context, async (tracker, _) =>
+                await tracker.ReadAsync(context, caseId, context.RequestAborted) is { } item
                     ? Results.Ok(item) : ApiErrors.CaseUnavailable()));
+
+        employee.MapPost("/cases/{caseId:guid}/messages", (HttpContext context, Guid caseId, EmployeeMessageRequest request) =>
+            WithTrackerAsync(context, (tracker, store) => store is PostgresCaseStore messages
+                ? messages.SendEmployeeMessageAsync(caseId, CaseMessages.Parse(request.Text, request.RetryToken),
+                    token => tracker.OwnsAsync(context, caseId, token), context.RequestAborted)
+                : Task.FromResult(Error("intake_unavailable", 503))));
     }
 
+    private static Task<IResult> WithTrackerAsync(HttpContext context,
+        Func<TrackerProjection, ICaseStore, Task<IResult>> operation) =>
+        WithRuntimeAsync(context, (_, identity, store, _) => operation(new(store, identity), store));
+
+    private static Task<IResult> WithRuntimeAsync(HttpContext context,
+        Func<IntakeRules, IEmployeeCaseIdentity, CaseCreation, Task<IResult>> operation) =>
+        WithRuntimeAsync(context, (rules, identity, store, secret) => operation(rules, identity,
+            new(store, identity, rules, secret, context.RequestServices.GetRequiredService<TimeProvider>())));
+
     private static async Task<IResult> WithRuntimeAsync(HttpContext context,
-        Func<IntakeRules, IEmployeeCaseIdentity, CaseCreation, Task<IResult>> operation)
+        Func<IntakeRules, IEmployeeCaseIdentity, ICaseStore, byte[], Task<IResult>> operation)
     {
         var services = context.RequestServices;
         var rules = services.GetRequiredService<IntakeRules>();
@@ -96,8 +111,7 @@ public static class IntakeApi
 
         try
         {
-            return await operation(rules, identity, new(store, identity, rules, secret,
-                services.GetRequiredService<TimeProvider>()));
+            return await operation(rules, identity, store, secret);
         }
         catch (Exception exception) when (exception is NpgsqlException or HttpRequestException
             or System.Text.Json.JsonException or TimeoutException or WorkflowPolicyUnavailableException

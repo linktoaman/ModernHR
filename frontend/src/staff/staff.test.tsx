@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import App from '../App';
 import { staffRoutes } from './staffApi';
@@ -52,6 +52,49 @@ afterEach(() => {
   else Reflect.deleteProperty(dialog, 'showModal');
   if (originalClose) Object.defineProperty(dialog, 'close', originalClose);
   else Reflect.deleteProperty(dialog, 'close');
+});
+
+/** ab71633e3b9745a5a5742419a59990ca TASK-002 AC-004: The staff thread uses the typed action and the staff projection. */
+test('sends a staff follow-up only with a commit receipt and reads the closed thread', async () => {
+  const user = userEvent.setup();
+  window.history.replaceState(null, '', `/staff/cases/${caseId}/messages`);
+  const incoming = {
+    messageId: 'message-one', text: 'Synthetic reporter message', senderSide: 'reporter',
+    senderLabel: 'Reporter (anonymous)', sentAt: '2026-01-04T01:00:00Z',
+  };
+  const outgoing = {
+    messageId: 'message-two', text: 'Synthetic reply', senderSide: 'staff',
+    senderLabel: 'Case staff', sentAt: '2026-01-04T02:00:00Z',
+  };
+  const open = { ...detail, mode: 'anonymous', namedReporter: null, capabilities: ['sendMessage'], messages: [incoming] };
+  const sent = { ...open, messages: [incoming, outgoing], revision: 3 };
+  fetchRequest.mockResolvedValueOnce(response(200, open))
+    .mockResolvedValueOnce(response(200, { revision: 3 }))
+    .mockResolvedValueOnce(response(200, outgoing))
+    .mockResolvedValueOnce(response(200, sent))
+    .mockResolvedValueOnce(response(200, { ...sent, closed: true, capabilities: [] }));
+  render(<App session={session} />);
+
+  expect(await screen.findByText('Reporter (anonymous)')).toBeTruthy();
+  await user.type(screen.getByRole('textbox', { name: 'Message' }), outgoing.text);
+  const send = screen.getByRole('button', { name: 'Send message' });
+  await user.click(send);
+  expect(await screen.findByText(/Sending could not be confirmed/)).toBeTruthy();
+  expect(screen.queryByText('Message sent.')).toBeNull();
+  await user.click(send);
+  expect(await screen.findByText('Message sent.')).toBeTruthy();
+  expect(fetchRequest.mock.calls[1][0]).toBe(`/api/v1/staff/cases/${caseId}/actions`);
+  expect(fetchRequest.mock.calls[1][1]?.body).toBe(fetchRequest.mock.calls[2][1]?.body);
+  expect(JSON.parse(String(fetchRequest.mock.calls[2][1]?.body))).toEqual({
+    action: 'sendMessage', expectedRevision: 2, text: outgoing.text, retryToken: expect.any(String),
+  });
+
+  const refresh = screen.getByRole('button', { name: 'Refresh messages' });
+  await waitFor(() => expect(refresh).toHaveProperty('disabled', false));
+  await user.click(refresh);
+  expect(await screen.findByText('This case is closed and read-only.')).toBeTruthy();
+  expect(screen.getByText(outgoing.text)).toBeTruthy();
+  expect(screen.queryByRole('textbox', { name: 'Message' })).toBeNull();
 });
 
 /** c49df8d6163b4fd1b8aee92f4f9656bc TASK-004 AC-007: Scoped results sort by urgency and age, and tabs refetch. */

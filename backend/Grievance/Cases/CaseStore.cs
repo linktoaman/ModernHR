@@ -21,9 +21,10 @@ public interface ICaseStore
     Task ActivateAsync(Guid caseId, ReporterLink link, CancellationToken token);
     Task<EmployeeCase?> ReadAsync(Guid caseId, CancellationToken token);
     Task<IReadOnlyList<EmployeeCase>> ListAsync(Guid[] caseIds, CancellationToken token);
+    Task<TrackerDetail?> ReadTrackerAsync(Guid caseId, CancellationToken token);
 }
 
-internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePolicy deadlines, StaffAccess? staffAccess = null)
+internal sealed partial class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePolicy deadlines, StaffAccess? staffAccess = null)
     : ICaseStore, ICaseEvidenceAccess, IRestrictedAudit
 {
     public async Task<StagedCase?> FindRetryAsync(byte[] retryKey, CancellationToken token)
@@ -240,13 +241,14 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
                         CASE WHEN named AND @named_permission THEN named_label END,
                         CASE WHEN @resolution_permission THEN internal_resolution END,
                         workflow_policy_version, measurement_eligible, acknowledgment_due_at, acknowledged_at, complexity,
-                        resolution_due_at, resolved_at, closed_at, triage_confirmed
+                        resolution_due_at, resolved_at, closed_at, triage_confirmed, named
                     FROM case_data.case_record WHERE case_id = @case_id
                     """, transaction.Connection, transaction);
                 command.Parameters.AddWithValue("case_id", caseId);
                 command.Parameters.AddWithValue("named_permission", actor.Has(StaffPermission.ReadNamedReporter));
                 command.Parameters.AddWithValue("resolution_permission", actor.Has(StaffPermission.ReadResolution));
                 StaffDetail detail;
+                bool named;
                 await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
                 {
                     if (!await reader.ReadAsync(cancellationToken))
@@ -254,6 +256,7 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
                         return null;
                     }
                     var timing = ReadTiming(reader, 8);
+                    named = reader.GetBoolean(17);
                     var suggestedRoute = Text(reader, 3);
                     var controls = await StaffAccessPolicy.CaseControlsAsync(actor, scope, suggestedRoute, timing,
                         timing is null ? null : deadlines.FindRules(timing), cancellationToken);
@@ -266,6 +269,11 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
                 }
                 return detail with
                 {
+                    Capabilities = !scope.Closed && actor.Has(StaffPermission.WriteMessages)
+                        ? [.. detail.Capabilities, "sendMessage"] : detail.Capabilities,
+                    Messages = actor.Has(StaffPermission.ReadMessages)
+                        ? await CaseMessages.ReadAsync(transaction, caseId,
+                            message => CaseMessages.StaffView(message, named, detail.NamedReporter), cancellationToken) : null,
                     Investigation = actor.Has(StaffPermission.ReadInvestigation)
                         ? await Investigation.ReadAsync(transaction, caseId, cancellationToken) : null,
                     Evidence = actor.Has(StaffPermission.ReadEvidence)
@@ -487,7 +495,8 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
 
     internal async Task<(StaffActionStatus Status, TReceipt? Receipt)> GuardStaffWriteAsync<TReceipt>(Guid? reference,
         Guid caseId, StaffPermission permission, string auditAction, long? expectedRevision,
-        Func<NpgsqlTransaction, CancellationToken, Task<TReceipt?>> stage, CancellationToken token) where TReceipt : class
+        Func<NpgsqlTransaction, CancellationToken, Task<TReceipt?>> stage, CancellationToken token,
+        Func<NpgsqlTransaction, CancellationToken, Task<TReceipt?>>? replay = null) where TReceipt : class
     {
         await using var connection = await dataSource.OpenConnectionAsync(token);
         await using var transaction = await connection.BeginTransactionAsync(token);
@@ -499,11 +508,19 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
             await transaction.CommitAsync(token);
             return (StaffActionStatus.Unavailable, null);
         }
+        if (replay is not null && await replay(transaction, token) is { } committed)
+        {
+            var stillAllowed = await StillAllowedAsync();
+            await AuditAsync(reference, stillAllowed ? caseId : null, auditAction,
+                stillAllowed ? AuditResult.Allowed : AuditResult.Denied, token, connection, transaction);
+            await transaction.CommitAsync(token);
+            return stillAllowed ? (StaffActionStatus.Applied, committed) : (StaffActionStatus.Unavailable, null);
+        }
         if (!WorkflowEvents.CanWrite(scope!.Closed, scope.Revision, expectedRevision))
         {
             await AuditAsync(reference, caseId, auditAction, AuditResult.Failed, token, connection, transaction);
             await transaction.CommitAsync(token);
-            return (StaffActionStatus.Stale, null);
+            return (scope.Closed && replay is not null ? StaffActionStatus.Closed : StaffActionStatus.Stale, null);
         }
 
         var receipt = await stage(transaction, token);
@@ -536,7 +553,8 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
 
     internal async Task<(StaffActionStatus Status, TReceipt? Receipt)> GuardEmployeeMessageWriteAsync<TReceipt>(
         Guid caseId, Func<CancellationToken, Task<bool>> ownsCase,
-        Func<NpgsqlTransaction, CancellationToken, Task<TReceipt?>> stage, CancellationToken token) where TReceipt : class
+        Func<NpgsqlTransaction, CancellationToken, Task<TReceipt?>> stage, CancellationToken token,
+        Func<NpgsqlTransaction, CancellationToken, Task<TReceipt?>>? replay = null) where TReceipt : class
     {
         if (!await ownsCase(token))
         {
@@ -550,9 +568,13 @@ internal sealed class PostgresCaseStore(NpgsqlDataSource dataSource, DeadlinePol
         {
             return (StaffActionStatus.Unavailable, null);
         }
+        if (replay is not null && await replay(transaction, token) is { } committed)
+        {
+            return await ownsCase(token) ? (StaffActionStatus.Applied, committed) : (StaffActionStatus.Unavailable, null);
+        }
         if (!WorkflowEvents.CanWrite(scope.Closed, scope.Revision, expectedRevision: null))
         {
-            return (StaffActionStatus.Stale, null);
+            return (replay is not null ? StaffActionStatus.Closed : StaffActionStatus.Stale, null);
         }
 
         var receipt = await stage(transaction, token);

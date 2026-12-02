@@ -101,7 +101,8 @@ test('focuses a required question and removes obsolete answers from the draft an
   await screen.findByRole('heading', { name: 'Grievance received' });
 });
 
-/** b787f3d5b5b6414a862a7ce9e83f9693 TASK-003 AC-006: Matching guidance precedes submit, retry reuses the payload, and only a commit shows the receipt. */
+/** b787f3d5b5b6414a862a7ce9e83f9693 TASK-003 AC-006: Guidance precedes submit and only a commit shows the receipt.
+ * ab71633e3b9745a5a5742419a59990ca TASK-002 AC-003: The new-case receipt opens a freshly loaded owner detail. */
 test('shows matching urgent guidance before posting and waits for a committed receipt', async () => {
   const user = userEvent.setup();
   let finishSubmission: (result: Response) => void = () => {};
@@ -129,8 +130,17 @@ test('shows matching urgent guidance before posting and waits for a committed re
   await screen.findByRole('heading', { name: 'Grievance received' });
   expect(screen.getByText(committed.caseId)).toBeTruthy();
   expect(screen.getByText(/not an acknowledgment from case staff/)).toBeTruthy();
-  expect(screen.getByRole('link', { name: 'Open case' }).getAttribute('href'))
-    .toBe(employeeRoutes.case(committed.caseId));
+  fetchRequest.mockResolvedValueOnce(response(200, {
+    ...committed, categoryId: 'example', canCompose: true, messages: [],
+    milestones: { submittedAt: committed.submittedAt, acknowledgedAt: null, closedAt: null },
+  })).mockResolvedValueOnce(response(200, [{ ...committed, categoryId: 'example' }]));
+  const openCase = screen.getByRole('link', { name: 'Open case' });
+  expect(openCase.getAttribute('href')).toBe(employeeRoutes.case(committed.caseId));
+  await user.click(openCase);
+  expect(await screen.findByRole('heading', { name: 'Example category' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'Case information' })).toBeTruthy();
+  expect(fetchRequest.mock.calls[3][0]).toBe(`/api/v1/employee/cases/${committed.caseId}`);
   await user.click(screen.getByRole('link', { name: 'Back to my grievances' }));
   await waitFor(() => expect(screen.getByRole('heading', { name: 'My grievances' })).toBeTruthy());
+  expect(await screen.findByRole('link', { name: new RegExp(committed.caseId) })).toBeTruthy();
 });
