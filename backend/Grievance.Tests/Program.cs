@@ -17,6 +17,8 @@ WorkflowTests.DeadlinesFollowVersionedRules();
 WorkflowTests.ClosureProducesAnAtomicChangeAndBlocksSend();
 await ReportingTests.StagesOnlyApprovedMilestoneCountsAsync();
 ReportingTests.AppliesApprovedMeasurementRules();
+StaffLifecycleTests.OversightProjection();
+StaffLifecycleTests.OversightKpiPopulation();
 await SnapshotTests.WithholdsUncheckedSetsAsync();
 await SnapshotTests.ReadsOnlyPublishedViewsAsync();
 await EvidenceTests.FailedUploadsPreserveExistingRecordsAsync();
