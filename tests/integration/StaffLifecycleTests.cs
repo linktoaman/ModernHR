@@ -176,6 +176,7 @@ internal static partial class StaffLifecycleTests
         await fixture.ClosureRaceAsync(ordinary);
         await fixture.AuditAndRetentionAsync(ordinary, evidence, anonymous);
         await fixture.TrackerMessagingAsync();
+        await fixture.OversightPublicationAsync();
     }
 
     private static long Revision(JsonElement result) => result.GetProperty("revision").GetInt64();
@@ -240,6 +241,7 @@ internal static partial class StaffLifecycleTests
                 builder.Services.AddSingleton<IApprovedEvidencePolicy>(Adapters);
                 builder.Services.AddSingleton<IPrivateEvidenceObjects>(Adapters);
                 builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(runtime));
+                RegisterOversightFixture(builder, runtime, admin);
             });
             await host.StartAsync();
             client.BaseAddress = new Uri(host.Urls.Single() + "/api/v1/");
@@ -503,6 +505,7 @@ internal static partial class StaffLifecycleTests
         IApprovedEvidencePolicy, IPrivateEvidenceObjects
     {
         private readonly Dictionary<string, Guid> references = new[] { "reporter", "employee", "hr", "conflicted", "independent", "limited", "oversight", "operator" }
+            .Concat(["oversight-staff", "oversight-operator"])
             .ToDictionary(actor => actor, _ => Guid.NewGuid());
         private readonly ConcurrentDictionary<Guid, ReporterLink> links = new();
         public ConcurrentDictionary<CaseEvidenceReference, byte[]> Objects { get; } = new();
@@ -529,6 +532,8 @@ internal static partial class StaffLifecycleTests
             {
                 "reporter" or "employee" => new[] { "employee" },
                 "oversight" => new[] { "oversight" },
+                "oversight-staff" => new[] { "oversight", "case_staff" },
+                "oversight-operator" => new[] { "oversight", "operator" },
                 "operator" => new[] { "operator", "case_staff" },
                 _ => new[] { "case_staff" }
             };

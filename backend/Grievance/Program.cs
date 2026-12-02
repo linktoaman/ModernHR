@@ -1,5 +1,6 @@
 using HRConnect.Grievance.Cases;
 using HRConnect.Grievance.Employee;
+using HRConnect.Grievance.Oversight;
 using HRConnect.Grievance.Security;
 
 GrievanceHost.Build(args).Run();
@@ -13,6 +14,7 @@ public static class GrievanceHost
         builder.Services.AddWorkspaceSecurity(builder.Configuration);
         builder.Services.AddEmployeeIntake(builder.Configuration);
         builder.Services.AddStaffQueues(builder.Configuration);
+        builder.Services.AddOversightSnapshots(builder.Configuration);
         registerApprovedAdapters?.Invoke(builder);
 
         var app = builder.Build();
@@ -34,8 +36,9 @@ public static class GrievanceHost
         var staff = api.MapGroup("/staff").RequireAuthorization(WorkspacePolicies.Staff);
         staff.MapGet("/", () => TypedResults.NoContent());
         staff.MapStaffQueues();
-        api.MapGroup("/oversight").RequireAuthorization(WorkspacePolicies.Oversight)
-            .MapGet("/", () => TypedResults.NoContent());
+        var oversight = api.MapGroup("/oversight").RequireAuthorization(WorkspacePolicies.Oversight);
+        oversight.MapGet("/", () => TypedResults.NoContent());
+        oversight.MapOversightSnapshots();
         return app;
     }
 }
