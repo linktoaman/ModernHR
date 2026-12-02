@@ -9,5 +9,6 @@
     <ProjectReference Include="../Grievance/Grievance.csproj" />
     <Compile Include="../../tests/integration/StaffLifecycleTests.cs" Link="StaffLifecycleTests.cs" />
     <Compile Include="../../tests/integration/TrackerMessagingTests.cs" Link="TrackerMessagingTests.cs" />
+    <Compile Include="../../tests/integration/OversightPublicationTests.cs" Link="OversightPublicationTests.cs" />
   </ItemGroup>
 </Project>
