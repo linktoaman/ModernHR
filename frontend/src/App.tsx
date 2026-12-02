@@ -8,6 +8,8 @@ import {
   accessFailure, companyEndpoint, employeeRoutes, endCompanySession, isCaseId, loadPolicy,
 } from './employee/employeeApi';
 import type { AccessFailure, EmployeeCase as CommittedCase, IntakePolicy } from './employee/employeeApi';
+import PilotTrends from './oversight/PilotTrends';
+import { confirmOversightAccess, readApprovedViews, trendsRoute } from './oversight/oversightApi';
 import Banner, { LiveStatus } from './shared/ui';
 import WorkspaceShell from './shared/WorkspaceShell';
 import CaseWorkspace from './staff/CaseWorkspace';
@@ -27,7 +29,7 @@ const overview = { href: '#/workspace', label: 'Overview', title: 'Workplace Gri
 const rolePages = [
   { href: employeeRoutes.grievances, label: 'My grievances', role: 'employee' },
   { href: employeeRoutes.intake, label: 'Submit a grievance', role: 'employee' },
-  { href: '#/reports', label: 'Reports', role: 'oversight' },
+  { href: trendsRoute, label: 'Reports', role: 'oversight' },
 ] as const;
 
 function subscribeToLocation(notify: () => void) {
@@ -43,6 +45,7 @@ function getLocation() {
   const { hash, pathname, search } = window.location;
   if (hash) return hash;
   if (pathname.startsWith('/staff/')) return `#${pathname}${search}`;
+  if (`#${pathname}` === trendsRoute) return trendsRoute;
   return pathname.startsWith('/employee/') ? `#${pathname}` : '';
 }
 
@@ -60,11 +63,16 @@ export default function App({ session = null, discoverStaff = false }: {
   const [transferred, setTransferred] = useState(false);
   const [sessionState, setSessionState] = useState<'active' | 'clearing' | 'signed-out'>('active');
   const [verifiedStaffKind, setVerifiedStaffKind] = useState<QueueKind>();
+  const [verifiedOversight, setVerifiedOversight] = useState<boolean>();
+  const [oversightViews] = useState(readApprovedViews);
   const [company] = useState(() => ({
     signIn: companyEndpoint('signin'), signOut: companyEndpoint('signout'),
   }));
   const isEmployeeRoute = location.startsWith('#/employee/');
   const isStaffRoute = location.startsWith('#/staff/');
+  const isOversightRoute = location === trendsRoute;
+  const canUseOversight = session ? session.roles.includes('oversight') : verifiedOversight === true;
+  const discoverOversight = !session && oversightViews.length > 0 && sessionState === 'active';
   const staffCaseMatch = /^#\/staff\/cases\/([^/]+)(?:\/([^/]+))?$/.exec(location);
   const staffSection = sections.find(({ id }) => id === (staffCaseMatch?.[2] ?? 'triage'))?.id;
   const injectedStaffKind = session?.roles.includes('independent-team') ? 'independent'
@@ -110,6 +118,17 @@ export default function App({ session = null, discoverStaff = false }: {
     if (next !== staffRoutes.queue) setTransferred(false);
   }), []);
 
+  useEffect(() => {
+    if (!discoverOversight) return undefined;
+    const request = new AbortController();
+    void confirmOversightAccess(request.signal).then((allowed) => {
+      if (!request.signal.aborted) setVerifiedOversight(allowed);
+    }).catch(() => {
+      if (!request.signal.aborted) setVerifiedOversight(false);
+    });
+    return () => request.abort();
+  }, [discoverOversight]);
+
   const denyEmployeeAccess = useCallback((failure: AccessFailure) => {
     setCommitted(undefined);
     setAccess(failure);
@@ -121,6 +140,7 @@ export default function App({ session = null, discoverStaff = false }: {
     setAccess(undefined);
     setTransferred(false);
     setVerifiedStaffKind(undefined);
+    setVerifiedOversight(undefined);
     if (session) await session.signOut();
     else if (company.signOut) await endCompanySession(company.signOut);
     setSessionState('signed-out');
@@ -129,16 +149,18 @@ export default function App({ session = null, discoverStaff = false }: {
 
   const pages = [overview, ...rolePages.filter(({ role }) => {
     if (sessionState !== 'active') return false;
-    if (role === 'employee' && isEmployeeRoute) return !!policy;
-    return session?.roles.includes(role) || (role === 'employee' && !!policy);
-  }), ...(staffKind && sessionState === 'active' ? [{
+    if (role === 'oversight') return canUseOversight;
+    if (isOversightRoute) return false;
+    return isEmployeeRoute ? !!policy : !!(session?.roles.includes(role) || policy);
+  }), ...(!isOversightRoute && staffKind && sessionState === 'active' ? [{
     href: staffRoutes.queue, label: staffKind === 'independent' ? 'Independent queue' : 'Case operations',
   }] : [])];
   const activePage = pages.find(({ href }) => href === location);
   const isOverview = !location || location === overview.href;
   const blocking = sessionState !== 'active';
   const showSignOut = sessionState === 'clearing'
-    || (!blocking && canEndSession && (!!session || !!policy || !!staffKind || isStaffRoute));
+    || (!blocking && canEndSession
+      && (!!session || !!policy || !!staffKind || isStaffRoute || canUseOversight));
   let content;
 
   if (sessionState === 'clearing') {
@@ -146,6 +168,14 @@ export default function App({ session = null, discoverStaff = false }: {
   } else if (sessionState === 'signed-out') {
     content = <SignIn outcome="sign-in-required"
       signInUrl={company.signOut ? company.signIn : undefined} />;
+  } else if (isOversightRoute) {
+    if (canUseOversight) {
+      content = <PilotTrends views={oversightViews} />;
+    } else if (discoverOversight && verifiedOversight === undefined) {
+      content = <LiveStatus>Checking oversight access…</LiveStatus>;
+    } else {
+      content = <Banner title="Workspace unavailable">This restricted workspace cannot be accessed.</Banner>;
+    }
   } else if (isStaffRoute) {
     if (canUseStaffRoutes && (location === staffRoutes.queue || location === staffRoutes.closed)) {
       const status = location === staffRoutes.closed ? 'closed' : 'open';
@@ -169,8 +199,9 @@ export default function App({ session = null, discoverStaff = false }: {
           <h1>{isOverview ? overview.title : (activePage?.label ?? 'Workspace unavailable')}</h1>
           {isOverview && <p>Employee relations workspace</p>}
         </div>
-        {(session || staffKind) && isOverview && <p>Choose a workspace area from the navigation.</p>}
-        {!session && !policy && !staffKind && (
+        {(session || staffKind || canUseOversight) && isOverview
+          && <p>Choose a workspace area from the navigation.</p>}
+        {!session && !policy && !staffKind && !canUseOversight && (
           <Banner title="Pilot access unavailable">
             {company.signIn && company.signOut ? (
               <a href={employeeRoutes.signIn}>Employee company sign-in</a>
