@@ -15,6 +15,8 @@ StaffAccessTests.ConflictTransferRevokesFormerScope();
 await StaffAccessTests.CaseDetailUsesScopedControlsAsync();
 WorkflowTests.DeadlinesFollowVersionedRules();
 WorkflowTests.ClosureProducesAnAtomicChangeAndBlocksSend();
+await ReportingTests.StagesOnlyApprovedMilestoneCountsAsync();
+ReportingTests.AppliesApprovedMeasurementRules();
 await EvidenceTests.FailedUploadsPreserveExistingRecordsAsync();
 await EvidenceTests.SameDownloadPathRechecksTransferredScopeAsync();
 StaffLifecycleTests.ConflictAndClosurePolicy();
