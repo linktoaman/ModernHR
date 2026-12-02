@@ -13,11 +13,11 @@ internal interface IReportingFacts
     Task<IReadOnlyList<ReportingFact>> ReadAsync(ReportingPolicy policy, CancellationToken token);
 }
 
-internal sealed class PublicationReportingFacts(NpgsqlDataSource publicationInput) : IReportingFacts
+internal sealed class PublicationReportingFacts(NpgsqlTransaction snapshot) : IReportingFacts
 {
     public async Task<IReadOnlyList<ReportingFact>> ReadAsync(ReportingPolicy policy, CancellationToken token)
     {
-        await using var command = publicationInput.CreateCommand("""
+        await using var command = new NpgsqlCommand("""
             SELECT submission.case_id, fact.category_id, submission.workflow_policy_version,
                 submission.acknowledgment_due_at, milestone.kind, milestone.occurred_at,
                 milestone.complexity, milestone.resolution_due_at
@@ -29,7 +29,7 @@ internal sealed class PublicationReportingFacts(NpgsqlDataSource publicationInpu
             WHERE submission.kind = 'Submitted' AND submission.occurred_at >= @start
                 AND submission.occurred_at < @end AND fact.category_id = ANY(@categories)
             ORDER BY submission.case_id, milestone.case_revision
-            """);
+            """, snapshot.Connection, snapshot);
         command.Parameters.AddWithValue("start", policy.StartsAt.ToUniversalTime());
         command.Parameters.AddWithValue("end", policy.EndsBefore.ToUniversalTime());
         command.Parameters.AddWithValue("as_of", policy.AsOf.ToUniversalTime());
