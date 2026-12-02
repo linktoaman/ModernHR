@@ -1,10 +1,10 @@
 namespace HRConnect.Grievance.Oversight;
 
-internal enum ClassificationBasis { Unspecified, FirstClassification, EffectiveAtOutcome }
-internal enum UnclassifiedTreatment { Unspecified, ExcludeFromResolution, DeferResolution }
-internal enum PendingTreatment { Unspecified, ExcludeFromMeasurement, DeferMetric }
+public enum ClassificationBasis { Unspecified, FirstClassification, EffectiveAtOutcome }
+public enum UnclassifiedTreatment { Unspecified, ExcludeFromResolution, DeferResolution }
+public enum PendingTreatment { Unspecified, ExcludeFromMeasurement, DeferMetric }
 
-internal sealed record ReportingPolicy(string Version, string PeriodId, string SliceId, DateTimeOffset StartsAt,
+public sealed record ReportingPolicy(string Version, string PeriodId, string SliceId, DateTimeOffset StartsAt,
     DateTimeOffset EndsBefore, DateTimeOffset AsOf, IReadOnlySet<string> CategoryIds,
     IReadOnlySet<string> WorkflowPolicyVersions, IReadOnlySet<string> ResolutionTiers,
     ClassificationBasis Classification, UnclassifiedTreatment Unclassified, PendingTreatment PendingAcknowledgment,
@@ -31,9 +31,9 @@ internal interface IApprovedReportingPolicies
     ReportingPolicy? FindEffective(string periodId, string sliceId, DateTimeOffset now);
 }
 
-internal sealed record KpiCount(int WithinTarget, int Measured);
+public sealed record KpiCount(int WithinTarget, int Measured);
 
-internal sealed record ReportingCandidate(string PolicyVersion, string PeriodId, string SliceId, DateTimeOffset AsOf,
+public sealed record ReportingCandidate(string PolicyVersion, string PeriodId, string SliceId, DateTimeOffset AsOf,
     IReadOnlyDictionary<string, int?> CategoryCounts, KpiCount? Acknowledgment,
     IReadOnlyDictionary<string, KpiCount?> ResolutionByTier);
 
